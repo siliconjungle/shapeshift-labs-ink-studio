@@ -44,7 +44,7 @@ Scene-specific extras that may exist in a story (ignored by the generic pipeline
 - The old player also had damping (0.85 / 0.65 / 0.78) on some channels; v2 has none. Old numbers are not directly comparable.
 
 ## Other conventions
-- Hands: there are no finger channels. A "fist" is `WristPitch ~0.45`, `WristRoll ~0.15`.
+- Hands: there are no finger channels or fist morphs. `WristPitch ~0.45`, `WristRoll ~0.15` gives a fist-like tilt; a readable fist is a scene-side squash of the wrist node (see pitfalls #46). Side check: `Wrist_R` is at -x (his right), see pitfalls #45.
 - Head mesh bone is scaled 1.12 in the scene (the chibi head); the rig points `MOUTH/EYE/HEADTOP` in `mbk_rig.py` include that factor.
 - Rig reach: shoulder -> wrist is about 0.47 rig m; IK pulls out-of-reach targets in to that.
 - Joint limits above are what `blend.py` / `author_template.py` clip to and what `check_story.py` fails on. Rig-measured numbers (`TORSO`, `SLEEVE`, `ELBOW`, ...) live in `mbk_rig.py`.
