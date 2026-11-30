@@ -1,0 +1,18 @@
+{
+  "_comment": "Copy to config.json (the first run does it for you) and replace EVERY <placeholder> with a real absolute path. All paths must be on one drive that is not C: or D: (the scripts refuse anything else). config.json is gitignored.",
+  "required_drive": "F:",
+  "kimodo_repo": "F:/path/to/kimodo",
+  "kimodo_python": "F:/path/to/kimodo/.venv/Scripts/python.exe",
+  "motionbricks_repo": "F:/path/to/motionbricks",
+  "motionbricks_python": "F:/path/to/motionbricks/.venv/Scripts/python.exe",
+  "hf_home": "F:/path/to/huggingface-cache",
+  "cache_root": "F:/path/to/radbroru-mbk-caches",
+  "radbro_glb": "",
+  "encoder_port": 9561,
+  "encoder_quant": "4bit",
+  "gpu_device": "cuda:0",
+  "model": "Kimodo-SOMA-RP-v1.2",
+  "min_free_gpu_mib_encoder": 6500,
+  "min_free_gpu_mib_kimodo": 3500,
+  "min_free_gpu_mib_mb": 2500
+}

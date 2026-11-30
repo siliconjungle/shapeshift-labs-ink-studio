@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Radbro story preview</title>
+<!-- Minimal preview of a story.json on YOUR Radbro GLB (no GLB is shipped with the skill).
+     Same pose maths as the player (actingPose.js, mapping v2). Three.js is loaded from a CDN (same version as the Radbro app).
+     Use it:  1) serve this folder:  python -B -m http.server 8899 --bind 127.0.0.1   (run it from the work folder that holds story.json AND a copy of this file,
+                                      on F:, with TEMP on F: - see README)
+              2) open  http://127.0.0.1:8899/preview.html?story=story.json&glb=radbro.glb
+              or open the file and pick the two files with the buttons (file:// works too; the pickers need no server).
+     Keys: space = play / pause, left / right = one sample, drag = orbit, wheel = zoom. -->
+<style>
+  :root { --bg:#20262b; --fg:#e8eef2; --muted:#9db0bd; --acc:#6cc4ff; }
+  @media (prefers-color-scheme: light) { :root { --bg:#eef2f5; --fg:#1b2329; --muted:#5a6b78; --acc:#0a6cbd; } }
+  html,body { margin:0; height:100%; background:var(--bg); color:var(--fg); font:14px/1.4 system-ui,sans-serif; overflow:hidden; }
+  #bar { position:fixed; left:0; right:0; bottom:0; padding:10px 16px; display:flex; flex-wrap:wrap; gap:10px 16px; align-items:center; background:color-mix(in srgb,var(--bg) 88%,transparent); }
+  #bar input[type=range] { flex:1 1 320px; min-width:200px; accent-color:var(--acc); }
+  #top { position:fixed; left:16px; top:12px; right:16px; display:flex; flex-wrap:wrap; gap:8px 16px; align-items:center; }
+  button, label.file { background:var(--acc); color:#fff; border:0; border-radius:6px; padding:6px 12px; cursor:pointer; font:inherit; }
+  label.file input { display:none; }
+  #info { color:var(--muted); }
+  #msg { color:#ff9a8a; }
+  canvas { display:block; }
+</style>
+<script type="importmap">
+{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.module.js", "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.180.0/examples/jsm/" } }
+</script>
+</head>
+<body>
+<div id="top">
+  <label class="file">Story (story.json)<input id="fStory" type="file" accept=".json,application/json"></label>
+  <label class="file">Radbro GLB<input id="fGlb" type="file" accept=".glb,.gltf"></label>
+  <span id="info">load a story and your Radbro GLB</span><span id="msg"></span>
+</div>
+<div id="bar">
+  <button id="play">Pause</button>
+  <input id="slider" type="range" min="0" max="1" step="1" value="0" aria-label="time">
+  <span id="time">0.00 s</span>
+  <label><input id="twos" type="checkbox"> on twos (15 poses / s)</label>
+  <label><input id="loop" type="checkbox" checked> loop</label>
+  <span id="face"></span> <span id="act"></span>
+</div>
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+const $ = (id) => document.getElementById(id);
+const msg = (t) => { $('msg').textContent = t || ''; };
+const FEET_Y = 0.010;                                          // the player puts the lowest sole here while ground = 1
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+document.body.appendChild(renderer.domElement);
+const scene = new THREE.Scene(); scene.background = new THREE.Color(0x20262b);
+const camera = new THREE.PerspectiveCamera(35, 1, 0.05, 50); camera.position.set(2.2, 1.4, 3.0);
+const controls = new OrbitControls(camera, renderer.domElement); controls.target.set(0, 0.8, 0); controls.update();
+scene.add(new THREE.HemisphereLight(0xdde8ff, 0x5a5446, 1.6));
+const sun = new THREE.DirectionalLight(0xfff0d8, 2.2); sun.position.set(-3, 5, 4); scene.add(sun);
+const grid = new THREE.GridHelper(4, 16, 0x6c7a85, 0x3a454d); scene.add(grid);
+const axes = new THREE.AxesHelper(0.4); axes.position.y = 0.002; scene.add(axes);        // x red = his left, y green = up, z blue = forward (start frame)
+function resize() { renderer.setSize(innerWidth, innerHeight); camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); }
+addEventListener('resize', resize); resize();
+
+let rig = null, motion = null, names = [], arr = [], t = 0, playing = true;
+
+function buildRig(gltf) {
+  const actor = gltf.scene; const group = new THREE.Group(); group.add(actor);
+  const need = (n) => { const o = actor.getObjectByName(n); if (!o) throw new Error(`the GLB has no node "${n}": this is not the Radbro rig`); return o; };
+  const b = { torso: need('TorsoPivot'), head: need('HeadPivot'), shoulders: [need('Sleeve_L'), need('Sleeve_R')], elbows: [need('Elbow_L'), need('Elbow_R')],
+              wrists: [need('Wrist_L'), need('Wrist_R')], legs: [need('Leg_L'), need('Leg_R')], knees: [need('Knee_L'), need('Knee_R')], ankles: [need('Ankle_L'), need('Ankle_R')] };
+  actor.rotation.order = 'YXZ'; b.head.rotation.order = 'YXZ'; b.head.scale.setScalar(1.12);
+  for (const s of b.shoulders) s.rotation.order = 'XZY';
+  const base = { sl: b.shoulders[0].position.clone(), sr: b.shoulders[1].position.clone() };
+  actor.traverse((o) => { if (o.isMesh) { o.frustumCulled = false; for (const m of [].concat(o.material)) { if (m.map) { m.map.magFilter = THREE.NearestFilter; m.map.minFilter = THREE.NearestFilter; } } } });
+  return { group, actor, b, base };
+}
+
+// the player's pose() (actingPose.js), channels in radians / rig metres. Sole height is approximated from the ankle nodes (ankle - 0.10 m).
+function pose(ch) {
+  const { actor, b, base, group } = rig; const g = (k) => ch[k] || 0;
+  actor.position.set(g('rootX'), g('rootY') + g('bodyBob'), g('rootZ'));
+  actor.rotation.set(g('rootPitch'), g('rootYaw'), g('rootRoll') + g('pelvisRoll'));
+  b.torso.rotation.set(g('torsoPitch'), g('torsoYaw'), g('torsoRoll'));
+  b.head.rotation.set(g('headPitch'), g('headYaw'), g('headRoll'));
+  for (let i = 0; i < 2; i++) {
+    const s = i ? 'right' : 'left', sg = i ? -1 : 1, sh = b.shoulders[i], bs = i ? base.sr : base.sl;
+    sh.rotation.set(-g(s + 'ArmForward'), sg * g(s + 'ArmTwist'), sg * g(s + 'ArmSpread'));
+    sh.position.set(bs.x - sg * g(s + 'Hunch'), bs.y + g(s + 'Shrug'), bs.z);
+    b.elbows[i].rotation.set(-g(s + 'ElbowBend'), 0, 0);
+    b.wrists[i].rotation.set(g(s + 'WristPitch'), 0, g(s + 'WristRoll'));
+    b.legs[i].rotation.set(-g(s + 'LegSwing'), 0, sg * g(s + 'LegSpread'));
+    b.knees[i].rotation.set(g(s + 'KneeBend'), 0, 0);
+    b.ankles[i].rotation.set(g(s + 'FootPitch'), sg * g(s + 'FootYaw'), 0);
+  }
+  actor.updateMatrixWorld(true);
+  const gw = g('ground');
+  if (gw > 0) {
+    const inv = new THREE.Matrix4().copy(group.matrixWorld).invert(), v = new THREE.Vector3(); let low = Infinity;
+    for (const a of b.ankles) { a.getWorldPosition(v).applyMatrix4(inv); low = Math.min(low, v.y - 0.10); }
+    actor.position.y += (FEET_Y - low) * gw; actor.updateMatrixWorld(true);
+  }
+}
+function sample(time, twos) {
+  const dur = motion.duration, fps = motion.fps, N = arr[0].length - 1;
+  let tt = ((time % dur) + dur) % dur; if (twos) tt = Math.floor(tt * 15 + 1e-6) / 15;
+  const f = tt * fps, i = Math.min(N - 1, Math.floor(f)), u = f - i, out = {};
+  for (let c = 0; c < names.length; c++) out[names[c]] = arr[c][i] + (arr[c][i + 1] - arr[c][i]) * u;
+  return out;
+}
+const hold = (track, x) => { let v = track && track[0] ? track[0][1] : ''; for (const k of (track || [])) { if (k[0] <= x) v = k[1]; else break; } return v; };
+function show() {
+  if (!rig || !motion) return;
+  const dur = motion.duration, tt = ((t % dur) + dur) % dur;
+  pose(sample(t, $('twos').checked));
+  $('time').textContent = tt.toFixed(2) + ' / ' + dur.toFixed(2) + ' s';
+  $('slider').value = Math.round(tt * motion.fps);
+  $('face').textContent = 'face: ' + hold(motion.cues && motion.cues.expression, tt);
+  const a = ((motion.cues && motion.cues.actions) || []).find((x) => tt >= x[1] && tt < x[2]);
+  $('act').textContent = a ? 'action: ' + a[0] : '';
+}
+function setMotion(m) {
+  if (!m.channels || !m.fps || !m.duration) { msg('this is not a Radbro story.json (needs channels, fps, duration)'); return; }
+  motion = m; names = Object.keys(m.channels); arr = names.map((n) => m.channels[n]);
+  $('slider').max = String(arr[0].length - 1); t = 0; msg('');
+  $('info').textContent = `${m.title || 'story'}: ${m.duration}s, ${m.fps} fps, ${names.length} channels`;
+  show();
+}
+async function setGlb(buf, label) {
+  try {
+    const gltf = await new GLTFLoader().parseAsync(buf, '');
+    if (rig) scene.remove(rig.group);
+    rig = buildRig(gltf); scene.add(rig.group); msg(''); show();
+  } catch (e) { msg(String(e.message || e)); }
+}
+$('fStory').onchange = async (e) => { const f = e.target.files[0]; if (f) setMotion(JSON.parse(await f.text())); };
+$('fGlb').onchange = async (e) => { const f = e.target.files[0]; if (f) await setGlb(await f.arrayBuffer(), f.name); };
+$('play').onclick = () => { playing = !playing; $('play').textContent = playing ? 'Pause' : 'Play'; };
+$('slider').oninput = (e) => { playing = false; $('play').textContent = 'Play'; t = Number(e.target.value) / motion.fps; show(); };
+addEventListener('keydown', (e) => {
+  if (e.code === 'Space') { e.preventDefault(); $('play').click(); }
+  if (motion && (e.code === 'ArrowLeft' || e.code === 'ArrowRight')) { playing = false; $('play').textContent = 'Play'; t += (e.code === 'ArrowLeft' ? -1 : 1) / motion.fps; show(); }
+});
+const Q = new URLSearchParams(location.search);
+(async () => {
+  try {
+    if (Q.get('story')) setMotion(await (await fetch(Q.get('story') + '?v=' + Date.now())).json());
+    if (Q.get('glb')) await setGlb(await (await fetch(Q.get('glb'))).arrayBuffer(), Q.get('glb'));
+    if (Q.get('t')) { t = parseFloat(Q.get('t')); playing = false; $('play').textContent = 'Play'; show(); }
+  } catch (e) { msg('could not load: ' + e.message); }
+})();
+let last = performance.now();
+renderer.setAnimationLoop((now) => {
+  const dt = (now - last) / 1000; last = now;
+  if (playing && motion) { t += dt; if (!$('loop').checked && t >= motion.duration) { t = motion.duration; playing = false; $('play').textContent = 'Play'; } show(); }
+  renderer.render(scene, camera);
+});
+window.__preview = { get motion() { return motion; }, setT(x) { t = x; show(); }, pose };
+</script>
+</body>
+</html>

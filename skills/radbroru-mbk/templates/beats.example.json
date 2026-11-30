@@ -1,0 +1,190 @@
+{
+ "_help": "Copy to <workdir>/beats.json. Keys starting with _ are ignored. Every field is explained in README.md ('beats.json: every field'). This example: 2 Kimodo prompts, 1 MotionBricks in-between, a gain, 1 hand-key beat, and a detail layer that puts the 'nod' segment's natural small movements onto the MotionBricks in-between (a detail layer goes over hand-keyed or MotionBricks windows, NOT over Kimodo frames the timeline already plays). 5 seconds, no loop.",
+ "title": "Example action",
+ "fps": 60,
+ "duration": 5.0,
+ "loops": false,
+ "seed": 7,
+ "root_xz": "keep",
+ "kimodo": {
+  "steps": 100,
+  "transition_frames": 5,
+  "segments": [
+   {
+    "id": "wave",
+    "seconds": 2.0,
+    "text": "A person stands and lifts the right hand to chest height, waves it gently twice, and lowers it"
+   },
+   {
+    "id": "nod",
+    "seconds": 2.0,
+    "text": "A person stands and nods the head twice, then shrugs the shoulders"
+   }
+  ]
+ },
+ "motionbricks": {
+  "_help": "context = Kimodo frame where the old motion ends (the 4 frames before it are used); target = Kimodo frame(s) he must arrive at; ntgt 1-4",
+  "inbetween": [
+   {
+    "name": "bridge",
+    "context": {
+     "seg": "wave",
+     "at": "end"
+    },
+    "target": {
+     "seg": "nod",
+     "at": 8
+    },
+    "ntgt": 2
+   }
+  ],
+  "locomotion": []
+ },
+ "timeline": [
+  {
+   "t0": 0.0,
+   "t1": 1.5,
+   "source": "kimodo",
+   "a": {
+    "seg": "wave",
+    "at": 0
+   },
+   "b": {
+    "seg": "wave",
+    "at": "end"
+   },
+   "mode": "lin"
+  },
+  {
+   "t0": 1.5,
+   "t1": 2.9,
+   "source": "mb:bridge",
+   "a": 0,
+   "b": "end",
+   "mode": "lin"
+  },
+  {
+   "t0": 2.9,
+   "t1": 5.0,
+   "source": "kimodo",
+   "a": {
+    "seg": "nod",
+    "at": 8
+   },
+   "b": {
+    "seg": "nod",
+    "at": "end"
+   },
+   "mode": "lin"
+  }
+ ],
+ "crossfade": 0.14,
+ "gains": [
+  {
+   "channels": [
+    "rightArmSpread",
+    "rightArmForward",
+    "rightElbowBend"
+   ],
+   "gain": 1.2,
+   "window": [
+    0.2,
+    0.6,
+    1.2,
+    1.5
+   ]
+  }
+ ],
+ "keys": [
+  {
+   "channel": "headRoll",
+   "rows": [
+    [
+     1.0,
+     0.0
+    ],
+    [
+     2.5,
+     0.06,
+     "e"
+    ],
+    [
+     4.0,
+     0.0,
+     "e"
+    ]
+   ],
+   "blend": [
+    0.5,
+    1.0,
+    4.0,
+    4.5
+   ]
+  }
+ ],
+ "ik": [],
+ "detail_layer": {
+  "windows": [
+   {
+    "seg": "nod",
+    "gen": [
+     0.2,
+     1.6
+    ],
+    "story": [
+     1.5,
+     2.9
+    ]
+   }
+  ],
+  "gain": {
+   "torsoPitch": 0.5,
+   "torsoRoll": 0.5,
+   "torsoYaw": 0.45,
+   "headPitch": 0.4,
+   "headYaw": 0.5
+  },
+  "mute": []
+ },
+ "cues": {
+  "expression": [
+   [
+    0,
+    "neutral"
+   ],
+   [
+    2.5,
+    "blink_half"
+   ],
+   [
+    2.56,
+    "neutral"
+   ]
+  ],
+  "actions": [
+   [
+    "wave",
+    0.0,
+    1.5
+   ],
+   [
+    "bridge",
+    1.5,
+    2.9
+   ],
+   [
+    "nod",
+    2.9,
+    5.0
+   ]
+  ],
+  "beats": {
+   "fast": []
+  }
+ },
+ "retarget": {
+  "branch_penalty": 0.04,
+  "branch_stay": 0.02,
+  "high_arm_prior": 0.005
+ }
+}

@@ -1,0 +1,83 @@
+radbroru-mbk: optional patch for NVIDIA Kimodo (the Kimodo git checkout, Apache-2.0).
+It lets the Llama-3-8B text encoder load in 4-bit (TEXT_ENCODER_QUANT=4bit, about 5.5 GB of GPU instead of ~16 GB) and puts the encoder server's
+default temp folder in the system TEMP folder. These hunks are MODIFICATIONS of Apache-2.0 files:
+Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES, SPDX-License-Identifier: Apache-2.0 (the original notices stay in the files).
+The modifications below are offered under the same Apache-2.0 licence.
+Apply with:  python -B scripts/mbk.py patch-kimodo        (writes into YOUR Kimodo folder; use --check first, --revert to undo)
+
+diff --git a/kimodo/model/llm2vec/llm2vec.py b/kimodo/model/llm2vec/llm2vec.py
+index 6d01f57..6adee78 100644
+--- a/kimodo/model/llm2vec/llm2vec.py
++++ b/kimodo/model/llm2vec/llm2vec.py
+@@ -133,7 +133,16 @@ class LLM2Vec(nn.Module):
+ 
+         model_class = cls._get_model_class(config_class_name, enable_bidirectional=enable_bidirectional)
+ 
+-        model = model_class.from_pretrained(base_model_name_or_path, **kwargs)
++        if kwargs.get("quantization_config") is not None:
++            # Added by the radbroru-mbk patch: compressed (4-bit) loading. Load the plain base model (e.g. Meta Llama 3) compressed, then put the
++            # mntp adapter on top and merge it; transformers' own adapter auto-loading does not work together with compression.
++            from huggingface_hub import hf_hub_download
++            ad = json.load(open(hf_hub_download(base_model_name_or_path, "adapter_config.json")))
++            model = model_class.from_pretrained(ad["base_model_name_or_path"], **kwargs)
++            model = PeftModel.from_pretrained(model, base_model_name_or_path)
++            model = model.merge_and_unload()
++        else:
++            model = model_class.from_pretrained(base_model_name_or_path, **kwargs)
+ 
+         if os.path.isdir(base_model_name_or_path) and os.path.exists(f"{base_model_name_or_path}/config.json"):
+             with open(f"{base_model_name_or_path}/config.json", "r") as fIn:
+@@ -142,7 +151,7 @@ class LLM2Vec(nn.Module):
+             model.config._name_or_path = config._name_or_path
+ 
+         # For special case where config.json and adapter weights are in the same directory
+-        if hasattr(model, "peft_config"):
++        if hasattr(model, "peft_config") and kwargs.get("quantization_config") is None:
+             model = PeftModel.from_pretrained(
+                 model,
+                 base_model_name_or_path,
+diff --git a/kimodo/model/llm2vec/llm2vec_wrapper.py b/kimodo/model/llm2vec/llm2vec_wrapper.py
+index 3b08417..368ca09 100644
+--- a/kimodo/model/llm2vec/llm2vec_wrapper.py
++++ b/kimodo/model/llm2vec/llm2vec_wrapper.py
+@@ -30,12 +30,26 @@ class LLM2VecEncoder:
+             base_model_name_or_path = os.path.join(os.environ["TEXT_ENCODERS_DIR"], base_model_name_or_path)
+             peft_model_name_or_path = os.path.join(os.environ["TEXT_ENCODERS_DIR"], peft_model_name_or_path)
+ 
++        quant = os.environ.get("TEXT_ENCODER_QUANT", "").lower()  # added by the radbroru-mbk patch: "4bit" loads Llama compressed on the GPU (about 5.5 GB)
++        extra = {}
++        if quant in ("4bit", "8bit"):
++            from transformers import BitsAndBytesConfig
++            extra["quantization_config"] = (BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_compute_dtype=torch_dtype)
++                                            if quant == "4bit" else BitsAndBytesConfig(load_in_8bit=True))
++            extra["device_map"] = {"": 0}
+         self.model = LLM2Vec.from_pretrained(
+             base_model_name_or_path=base_model_name_or_path,
+             peft_model_name_or_path=peft_model_name_or_path,
+             torch_dtype=torch_dtype,
+             cache_dir=cache_dir,
++            **extra,
+         )
++        if extra:
++            self._device = "cuda"
++            self.model.eval()
++            for p in self.model.parameters():
++                p.requires_grad = False
++            return
+ 
+         env_device = os.environ.get("TEXT_ENCODER_DEVICE")
+         if env_device:
+diff --git a/kimodo/scripts/run_text_encoder_server.py b/kimodo/scripts/run_text_encoder_server.py
+index 14f90d7..ad448d9 100644
+--- a/kimodo/scripts/run_text_encoder_server.py
++++ b/kimodo/scripts/run_text_encoder_server.py
+@@ -15,7 +15,8 @@ os.environ["HF_ENABLE_PARALLEL_LOADING"] = "YES"
+ DEFAULT_TEXT = "A person walks and falls to the ground."
+ DEFAULT_SERVER_NAME = "0.0.0.0"
+ DEFAULT_SERVER_PORT = 9550
+-DEFAULT_TMP_FOLDER = "/tmp/text_encoder/"
++import tempfile as _tf
++DEFAULT_TMP_FOLDER = os.path.join(_tf.gettempdir(), "text_encoder") + os.sep  # system temp folder, where the web layer allows files (was /tmp)
+ DEFAULT_TEXT_ENCODER = "llm2vec"
+ TEXT_ENCODER_PRESETS = {
+     "llm2vec": {
