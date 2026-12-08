@@ -345,6 +345,13 @@ Refresh a running stream with the newly published manifest. The next
 render uses its revisions to reload changed visible chunks while retaining
 the existing handles for unchanged ones.
 
+The stream indexes chunk bounds for camera queries. At a fixed view, manifest
+updates only retest added or moved bounds. The per-render `stream.interestChanges`
+reports `added`, `removed`, and `updated` arrays of chunk IDs since the previous
+render. The query includes the guard band when enabled. A change to a matched
+chunk's bounds, layer, subjects, or level definition counts as `updated`.
+These events describe spatial interest before residency and draw budgets apply.
+
 ```js
 const response = await fetch(url, { cache: 'no-cache' });
 if (!response.ok) throw new Error('Could not refresh the Gaussian pack');

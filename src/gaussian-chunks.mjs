@@ -215,6 +215,8 @@ export function inspectGaussianChunkManifest(manifest) {
   const ids = new Set(), files = new Set();
   for (const chunk of chunks) {
     if (!validId(chunk?.id) || ids.has(chunk.id) || !validId(chunk.layer) ||
+        (chunk.subjects !== undefined && (!Array.isArray(chunk.subjects) ||
+          !Array.from(chunk.subjects).every(id => typeof id === 'string' && id.length > 0))) ||
         (chunk.footprints!==undefined && typeof chunk.footprints!=='boolean') ||
         (chunk.footprints && !manifest.footprints?.some(Boolean)) ||
         (chunk.footprintRevision!==undefined && (typeof chunk.footprintRevision!=='string' ||

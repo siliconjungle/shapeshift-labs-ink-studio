@@ -101,7 +101,7 @@
           const [left, right, bottom, top] = window;
           guard = visibility.frustum(camera, [left - x, right + x, bottom - y, top + y], opening?.to);
         }
-        const rows = query(view);
+        const rows = query(view, planes, guard);
         if (!Array.isArray(rows) || (count += rows.length) > maxCandidates)
           throw new RangeError('Scene stream query exceeds its candidate budget');
         const seen = new Set();

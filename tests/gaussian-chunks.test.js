@@ -126,6 +126,53 @@ test('the Gaussian loader fetches on demand, shares GPU handles, and bounds the 
   }
 });
 
+test('Gaussian chunk interest reports exact changes across camera and manifest updates', async t => {
+  const { createGaussianChunkStream } = await import('../webgpu.mjs');
+  const bounds = x => ({ min: [x - .2, -.2, -.2], max: [x + .2, .2, .2] });
+  const row = (id, x) => ({ id, layer: 'set', bounds: bounds(x),
+    levels: [{ id: 'base', file: id + '.bin', revision: 1, splats: 1, error: 0 }] });
+  const manifest = { schema: 'ink.gaussian-chunks.v1',
+    world: { bg: [0, 0, 0], radius: 8, cam: { target: [0, 0, 0], dist: 8, yaw: 0, pitch: 0 } },
+    chunks: [row('near', 0), row('stays', -.5), row('distant', 50),
+      ...Array.from({ length: 40 }, (_, i) => row('offscreen-' + i, 100 + i * 6))] };
+  const fetched = [];
+  const renderer = { maxSplats: 4,
+    uploadChunk(_data, { order }) { return { order, bytes: 80, count: 1, cpuMs: 0, dispose() {} }; },
+    renderChunks(_target, _world, handles) { return { orders: handles.map(handle => handle.order) }; } };
+  const stream = createGaussianChunkStream(renderer, ink.load().KIT, manifest, {
+    url: 'https://example.invalid/manifest.json', budgetBytes: 320, maxSplats: 4, guardPixels: 0,
+    startsPerFrame: 4, concurrency: 4, fetch(url) {
+      fetched.push(url.pathname);
+      return new Response(new Uint8Array(64));
+    }
+  });
+  t.after(() => stream.dispose());
+  const target = { width: 120, height: 100 };
+  const unchanged = { added: [], removed: [], updated: [] };
+  const changes = frame => stream.render(target, frame).stream.interestChanges;
+  assert.deepEqual(changes(), { ...unchanged, added: ['near', 'stays'] });
+  await stream.ready();
+  assert.deepEqual(changes(), unchanged);
+
+  const next = structuredClone(manifest);
+  next.chunks[0].bounds = bounds(50);
+  next.chunks[1].levels[0].revision = 2;
+  next.chunks[2].bounds = bounds(.5);
+  next.chunks[3].levels[0].revision = 2; // Offscreen revision creates no interest event.
+  next.chunks.push(row('new', 1));
+  next.chunks.reverse();
+  stream.updateManifest({ ...manifest, chunks: manifest.chunks.filter(chunk => chunk.id !== 'stays') });
+  stream.updateManifest(next);
+  assert.deepEqual(changes(), { added: ['new', 'distant'], removed: ['near'], updated: ['stays'] });
+  await stream.ready();
+  assert.deepEqual(changes(), unchanged);
+  stream.updateManifest(structuredClone(next));
+  assert.deepEqual(changes(), unchanged);
+  assert.deepEqual(changes({ target: [50, 0, 0] }), { ...unchanged, added: ['near'], removed: ['new', 'distant', 'stays'] });
+  assert.equal(fetched.filter(path => path === '/stays.bin').length, 2);
+  assert(!fetched.some(path => path.includes('offscreen')));
+});
+
 test('Gaussian streaming spreads uploads, cancels stale work and reuses decoded revisions', async t => {
   const { createGaussianChunkStream } = await import('../webgpu.mjs');
   const { setImmediate: turn } = require('node:timers/promises');

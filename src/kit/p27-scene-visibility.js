@@ -40,9 +40,11 @@
       throw new TypeError('Streaming chunks need ordered finite XYZ bounds');
     return Object.freeze({ min: Object.freeze(value.min.slice()), max: Object.freeze(value.max.slice()) });
   }
-  function visible({ min, max }, planes) {
-    return planes.every(([a, b, c, d]) =>
-      d + a*(a < 0 ? min[0] : max[0]) + b*(b < 0 ? min[1] : max[1]) + c*(c < 0 ? min[2] : max[2]) >= -1e-7);
+  function visible({ min, max }, planes, conservative = false) {
+    return planes.every(([a, b, c, d]) => {
+      const support = d + a*(a < 0 ? min[0] : max[0]) + b*(b < 0 ? min[1] : max[1]) + c*(c < 0 ? min[2] : max[2]);
+      return support >= -1e-7 || conservative && !finite(support);
+    });
   }
   function distance({ min, max }, point) {
     return Math.hypot(...point.map((value, axis) => Math.max(min[axis] - value, value - max[axis], 0)));

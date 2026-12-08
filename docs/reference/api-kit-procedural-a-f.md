@@ -345,7 +345,7 @@ Members and callable signatures come from the public entry point. Guide links po
 | `KIT.procedural.chunks.visibility.frustum` | function | `(camera, window = screen, entrance)` | [guide](../../README.md#retained-authoring), [source](../../src/kit/p27-scene-visibility.js) |
 | `KIT.procedural.chunks.visibility.projected` | function | `(box, camera, window)` | [guide](../../README.md#retained-authoring), [source](../../src/kit/p27-scene-visibility.js) |
 | `KIT.procedural.chunks.visibility.screen` | value | `array` | [guide](../../README.md#retained-authoring) |
-| `KIT.procedural.chunks.visibility.visible` | function | `({ min, max }, planes)` | [guide](../../README.md#retained-authoring), [source](../../src/kit/p27-scene-visibility.js) |
+| `KIT.procedural.chunks.visibility.visible` | function | `({ min, max }, planes, conservative = false)` | [guide](../../README.md#retained-authoring), [source](../../src/kit/p27-scene-visibility.js) |
 
 ## KIT.procedural.clearance
 
