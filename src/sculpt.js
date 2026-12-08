@@ -661,6 +661,50 @@ function makeSculpt(B, rest) {
         l2 = bx * bx + by * by + bz * bz;
       if (l2 > 1e-10) segs.push([a[0], a[1], a[2], bx, by, bz, l2, rf(cum[i] / tot), rf(cum[i + 1] / tot)]);
     }
+    // Each group only needs the part of space its swept segments can occupy.
+    // Keep the original segment order and use the bounds only to rule out a better distance.
+    const groupSize = 8;
+    const distanceGroups = segs.length >= 2 * groupSize ? [] : null;
+    if (distanceGroups) {
+      for (let start = 0; start < segs.length; start += groupSize) {
+        const end = Math.min(start + groupSize, segs.length);
+        const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
+        for (let j = start; j < end; j++) {
+          const s = segs[j], radius = Math.max(0, s[7], s[8]);
+          for (let axis = 0; axis < 3; axis++) {
+            const a = s[axis], b = a + s[axis + 3];
+            const pad = radius + 32 * Number.EPSILON * Math.max(1, Math.abs(a), Math.abs(b), radius);
+            min[axis] = Math.min(min[axis], Math.min(a, b) - pad);
+            max[axis] = Math.max(max[axis], Math.max(a, b) + pad);
+          }
+        }
+        distanceGroups.push({ start, end, min, max });
+      }
+    }
+    function scanSegments(x, y, z, start, end, d) {
+      for (let i = start; i < end; i++) {
+        const s = segs[i],
+          px = x - s[0],
+          py = y - s[1],
+          pz = z - s[2];
+        let t = (px * s[3] + py * s[4] + pz * s[5]) / s[6];
+        t = t < 0 ? 0 : t > 1 ? 1 : t;
+        const q = Math.hypot(px - s[3] * t, py - s[4] * t, pz - s[5] * t) - (s[7] + (s[8] - s[7]) * t);
+        if (q < d) d = q;
+      }
+      return d;
+    }
+    const distance = distanceGroups ? (x, y, z) => {
+      let d = 1e9;
+      for (const { start, end, min, max } of distanceGroups) {
+        const reach = Math.max(0, d);
+        if (x < min[0] - reach || x > max[0] + reach ||
+            y < min[1] - reach || y > max[1] + reach ||
+            z < min[2] - reach || z > max[2] + reach) continue;
+        d = scanSegments(x, y, z, start, end, d);
+      }
+      return d;
+    } : (x, y, z) => scanSegments(x, y, z, 0, segs.length, 1e9);
     const p = {
       bc: [cx, cy, cz],
       br: br + rmax,
@@ -680,20 +724,7 @@ function makeSculpt(B, rest) {
         }
         return at;
       },
-      sd(x, y, z) {
-        let d = 1e9;
-        for (let i = 0; i < segs.length; i++) {
-          const s = segs[i],
-            px = x - s[0],
-            py = y - s[1],
-            pz = z - s[2];
-          let t = (px * s[3] + py * s[4] + pz * s[5]) / s[6];
-          t = t < 0 ? 0 : t > 1 ? 1 : t;
-          const q = Math.hypot(px - s[3] * t, py - s[4] * t, pz - s[5] * t) - (s[7] + (s[8] - s[7]) * t);
-          if (q < d) d = q;
-        }
-        return d;
-      },
+      sd: distance,
       sample(f) {
         const res = this.res,
           sphere = (q, r) => {
