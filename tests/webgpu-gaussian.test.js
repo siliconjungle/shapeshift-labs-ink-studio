@@ -55,7 +55,7 @@ test('WebGPU keeps a multi-tile Gaussian order deterministic after offscreen cul
   const response = JSON.parse(event.data);
   assert.equal(response.error, undefined, JSON.stringify(response.error));
   assert.equal(response.result.exceptionDetails, undefined, JSON.stringify(response.result.exceptionDetails));
-  const { first, empty, edge, small, repeated, alternate, split, filtered, exact, projected, local, trimmed, resident,
+  const { first, empty, rasterOnly, edge, small, repeated, alternate, split, filtered, exact, projected, local, trimmed, resident,
     contours, validation } = response.result.result.value;
   assert.equal(validation, null);
   assert.equal(first.profile.visible, 692);
@@ -68,6 +68,15 @@ test('WebGPU keeps a multi-tile Gaussian order deterministic after offscreen cul
   assert.equal(empty.profile.visible, 0);
   assert.equal(empty.profile.sortCapacity, 0);
   assert.deepEqual(empty.pixel, [10, 20, 30, 255]);
+  assert.equal(empty.profile.projectionReused, false);
+  assert.equal(rasterOnly.profile.projectionReused, true);
+  assert.equal(rasterOnly.profile.cameraUpload.bytes, 0);
+  assert.deepEqual(rasterOnly.pixel, [32, 64, 128, 255]);
+  if (rasterOnly.profile.gpuMs) {
+    assert.equal(rasterOnly.profile.gpuMs.projectionCull, 0);
+    assert.equal(rasterOnly.profile.gpuMs.sorting, 0);
+    assert(rasterOnly.profile.gpuMs.raster >= 0);
+  }
   assert.equal(small.profile.visible, 1);
   assert.equal(small.profile.sortCapacity, 256);
   assert(small.pixel[0] > 245, String(small.pixel));
@@ -83,12 +92,22 @@ test('WebGPU keeps a multi-tile Gaussian order deterministic after offscreen cul
   assert.equal(resident.rejectedOverflow, true);
   assert.equal(resident.bytesWritten, 64);
   assert.equal(resident.initial.profile.visible, 2);
+  assert.equal(resident.unrelatedEdit.profile.projectionReused, true);
+  assert.deepEqual(resident.unrelatedEdit.pixel, resident.initial.pixel);
+  assert.equal(resident.replaced.profile.projectionReused, false);
+  assert(resident.replaced.pixel[0] > 245);
+  assert.equal(resident.edited.profile.projectionReused, false);
+  assert.equal(resident.edited.profile.visible, 2);
+  assert(resident.edited.pixel[0] > 245);
   assert.equal(resident.shrunk.profile.visible, 1);
   assert(resident.shrunk.pixel[0] > 245);
   assert.equal(resident.empty.profile.input, 0);
   assert.deepEqual(resident.empty.pixel, [10, 20, 30, 255]);
   assert.deepEqual(resident.restored.pixel, resident.initial.pixel);
   assert.deepEqual(resident.restored.profile.input, resident.initial.profile.input);
+  assert.equal(resident.rejectedTarget, true);
+  assert.equal(resident.retry.profile.projectionReused, true);
+  assert.deepEqual(resident.retry.pixel, resident.edited.pixel);
   assert(filtered.pixel[0] > 12 && filtered.pixel[0] < 100, String(filtered.pixel));
   assert.equal(filtered.profile.gaussianFilter.footprint, 'compensated');
   assert(exact.pixel[0] > projected.pixel[0] + 8, JSON.stringify({ exact, projected }));
@@ -115,6 +134,8 @@ test('WebGPU keeps a multi-tile Gaussian order deterministic after offscreen cul
   for (const depth of [contours.highDepth, contours.nativeDepth])
     assert(depth[0] > 20 && depth[0] < 235, String(depth));
   assert(contours.singleGrid[0] > 230 && contours.singleGrid[1] < 16, String(contours.singleGrid));
+  assert.equal(contours.textureUpdate.projectionReused, false);
+  assert(contours.updatedNative[0] > 230 && contours.updatedNative[1] < 16, String(contours.updatedNative));
   assert.deepEqual(contours.resolved, [32, 64, 255, 255]);
   assert(contours.rejectsMismatchedTargets);
 });
@@ -157,7 +178,9 @@ async function fixture({ createGaussianSplatRenderer, createGaussianContourResol
   }
   const cameraTarget = [0, 0, 0];
   const first = await capture(cameraTarget);
-  const empty = await capture([40, 0, 0]);
+  const offscreen = [40, 0, 0];
+  const empty = await capture(offscreen);
+  const rasterOnly = await capture(offscreen, false, 32, null, { background: [32, 64, 128] });
   const small = await capture([6, 0, 0]);
   const alternate = await capture(cameraTarget, true);
   const repeated = await capture(cameraTarget);
@@ -168,7 +191,20 @@ async function fixture({ createGaussianSplatRenderer, createGaussianContourResol
   rear.dispose();
   const colors = world([row(0, 2, red), row(0, 2, blue)]).data;
   const active = renderer.uploadChunk(colors, { order: 5, capacity: 512 });
-  const resident = { initial: await capture(cameraTarget, false, 32, [active]) };
+  const other = renderer.uploadChunk(colors.slice(0, 16), { order: 5 });
+  const selected = [active];
+  const resident = { initial: await capture(cameraTarget, false, 32, selected) };
+  renderer.updateChunk(other, colors.subarray(0, 16));
+  resident.unrelatedEdit = await capture(cameraTarget, false, 32, selected);
+  selected[0] = other;
+  resident.replaced = await capture(cameraTarget, false, 32, selected);
+  other.dispose();
+  selected[0] = active;
+  await capture(cameraTarget, false, 32, selected);
+  const edited = colors.slice();
+  edited[16 + 7] = colors[7];
+  renderer.updateChunk(active, edited);
+  resident.edited = await capture(cameraTarget, false, 32, selected);
   resident.bytesWritten = renderer.updateChunk(active, colors.subarray(0, 16));
   resident.shrunk = await capture(cameraTarget, false, 32, [active]);
   renderer.updateChunk(active, colors.subarray(0, 0));
@@ -177,6 +213,14 @@ async function fixture({ createGaussianSplatRenderer, createGaussianContourResol
   resident.restored = await capture(cameraTarget, false, 32, [active]);
   try { renderer.updateChunk(active, new Float32Array(513 * 16)); }
   catch (error) { resident.rejectedOverflow = error instanceof TypeError; }
+  const destroyedTarget = device.createTexture({ size: [size, size], format: renderer.format,
+    usage: GPUTextureUsage.RENDER_ATTACHMENT });
+  destroyedTarget.destroy();
+  renderer.updateChunk(active, edited);
+  device.pushErrorScope('validation');
+  renderer.renderChunks(destroyedTarget, dense, [active], { target: cameraTarget, dist: 4 });
+  resident.rejectedTarget = Boolean(await device.popErrorScope());
+  resident.retry = await capture(cameraTarget, false, 32, [active]);
   active.dispose();
   // The broad red Gaussian has its center just outside this frame.
   renderer.setWorld(world([row(0, 0, red, 8, 1)]));
@@ -280,6 +324,8 @@ fn adaptPoint(point: Point, order: u32) -> Point {
   try { dual.renderChunks(high, dense, [dualChunk], { ...dualFrame, nativeDepth: highDepth }); }
   catch (error) { contours.rejectsMismatchedTargets = error instanceof TypeError; }
   setPigmentTexture(0);
+  contours.textureUpdate = await dual.renderChunks(high, dense, [dualChunk], dualFrame);
+  contours.updatedNative = await centerPixel(native);
   await dual.renderChunks(high, dense, [dualChunk], { target: cameraTarget, dist: 4, ortho: true, pigment: 65280 });
   contours.singleGrid = await centerPixel(high);
   dual.dispose();
@@ -288,6 +334,6 @@ fn adaptPoint(point: Point, order: u32) -> Point {
   renderer.dispose();
   readback.destroy();
   image.destroy();
-  return { first, empty, edge, small, repeated, alternate, split, filtered, exact, projected, local, trimmed, resident,
+  return { first, empty, rasterOnly, edge, small, repeated, alternate, split, filtered, exact, projected, local, trimmed, resident,
     contours, validation: error ? error.message : null };
 }
