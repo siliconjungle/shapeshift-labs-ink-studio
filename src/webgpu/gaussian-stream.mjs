@@ -1,6 +1,7 @@
 import { captureStreamingCamera } from '../webgl/view.mjs';
 import { decodeGaussianChunkPayload, gaussianRecordBytes, gaussianRecordFloats, inspectGaussianChunkManifest } from '../gaussian-chunks.mjs';
 import { gaussianChunkBytes } from './gaussian-renderer.mjs';
+import { createGaussianChunkInterest } from './gaussian-interest.mjs';
 
 async function readPayload(response, size, signal) {
   signal.throwIfAborted();
@@ -48,7 +49,9 @@ export function createGaussianChunkStream(renderer, toolkit, manifest, {
   const cache = decodedCacheBytes ? bakeCache.create({ maxBytes: decodedCacheBytes }) : undefined;
   const waiting = new Set();
   let uploadScheduled = false;
-  let rows, cameraWorld, atlas, atlasKey, orders = new Map(), nextOrder = 0, disposed = false;
+  const visibility = kit?.procedural?.chunks?.visibility ?? toolkit?.procedural?.chunks?.visibility;
+  const interest = createGaussianChunkInterest(visibility?.visible);
+  let cameraWorld, atlas, atlasKey, definitions = new Map(), nextOrder = 0, disposed = false;
   let uploads = { bytes: 0, cpuMs: 0, chunks: 0 }, loads = 0, evictions = 0;
   let payloadBytes = 0, decodeCpuMs = 0;
 
@@ -58,23 +61,34 @@ export function createGaussianChunkStream(renderer, toolkit, manifest, {
     const styles = next.footprints ?? [];
     const key = JSON.stringify(styles);
     const slots = styles.map(Boolean);
-    const currentOrders = new Map();
+    const slotMask = slots.join(',');
+    const currentDefinitions = new Map();
     let orderCursor = nextOrder;
     const currentRows = next.chunks.map(chunk => {
-      const order = orders.get(chunk.id) ?? orderCursor++;
-      currentOrders.set(chunk.id, order);
-      return {
-        ...chunk,
-        levels: chunk.levels.filter(level => level.splats <= maxSplats).map(level => {
-          const encoding = level.encoding ?? 'raw', size = level.payloadBytes ?? level.splats * gaussianRecordBytes;
-          return {
-            ...level,
-            revision: JSON.stringify([level.revision, level.file, size, chunk.footprints ? (chunk.footprintRevision ?? key) : null]),
-            bytes: gaussianChunkBytes(level.splats),
-            input: { url: new URL(level.file, base), order, slots: chunk.footprints ? slots : undefined, encoding, size }
-          };
-        })
-      };
+      const previous = definitions.get(chunk.id);
+      const order = previous?.order ?? orderCursor++;
+      const profile = chunk.footprints ? chunk.footprintRevision ?? key : null;
+      const mask = chunk.footprints ? slotMask : null;
+      const previousLevels = previous && previous.profile === profile && previous.mask === mask ? previous.levels : null;
+      const levels = [];
+      for (const level of chunk.levels) {
+        const { id, file, revision, splats, error, maxDistance } = level;
+        if (splats > maxSplats) continue;
+        const encoding = level.encoding ?? 'raw', size = level.payloadBytes ?? splats * gaussianRecordBytes;
+        const old = previousLevels?.[levels.length];
+        if (old && old.id === id && old.file === file && old.sourceRevision === revision && old.splats === splats &&
+            old.error === error && old.maxDistance === maxDistance && old.input.encoding === encoding && old.input.size === size) {
+          levels.push(old);
+        } else {
+          levels.push({ id, file, sourceRevision: revision, splats, error, maxDistance,
+            revision: JSON.stringify([revision, file, size, profile]), bytes: gaussianChunkBytes(splats),
+            input: { url: new URL(file, base), order, slots: chunk.footprints ? slots : undefined, encoding, size } });
+        }
+      }
+      currentDefinitions.set(chunk.id, { order, profile, mask, levels });
+      return { id: chunk.id, layer: chunk.layer, levels, bounds: {
+        min: chunk.bounds.min.slice(), max: chunk.bounds.max.slice()
+      }, subjects: chunk.subjects?.slice() };
     }).filter(row => row.levels.length);
     if (key !== atlasKey) {
       const currentAtlas = slots.some(Boolean) ? renderer.createFootprintAtlas(styles, footprintAPI) : undefined;
@@ -82,9 +96,9 @@ export function createGaussianChunkStream(renderer, toolkit, manifest, {
       atlas = currentAtlas;
       atlasKey = key;
     }
-    orders = currentOrders;
+    definitions = currentDefinitions;
     nextOrder = orderCursor;
-    rows = currentRows;
+    interest.replace(currentRows);
     cameraWorld = next.world;
   }
 
@@ -137,7 +151,7 @@ export function createGaussianChunkStream(renderer, toolkit, manifest, {
   const planner = createSceneStream({
     budgetBytes, maxSplats, projectedError, layers, guardPixels, startsPerFrame, concurrency, maxPortals: 0,
     maxCandidates: 65536,
-    query: () => rows,
+    query: (_view, planes, guard) => interest.query(planes, guard),
     async load({ input, splats, revision }, { signal }) {
       const key = cache && JSON.stringify([input.url.href, revision, splats, input.encoding]);
       let data = cache?.read('gaussianChunk', key);
@@ -187,6 +201,7 @@ export function createGaussianChunkStream(renderer, toolkit, manifest, {
     uploads = { bytes: 0, cpuMs: 0, chunks: 0 };
     const failures = planner.failures();
     const stream = { ...planner.stats(), loads, evictions, ...scene.budget, failures, payloadBytes, decodeCpuMs,
+      interestChanges: interest.changes(),
       ...(cache && { decodedCache: cache.stats() }),
       ...(uploadBytesPerFrame !== undefined && { uploadBytesPerFrame, queuedUploads: waiting.size }),
       ...(atlas && { footprintBytes: atlas.bytes }),
