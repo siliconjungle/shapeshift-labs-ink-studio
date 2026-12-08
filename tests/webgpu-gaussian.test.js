@@ -17,12 +17,14 @@ test('WebGPU keeps a multi-tile Gaussian order deterministic after offscreen cul
   const url = pathToFileURL(filename).href;
   const moduleURL = pathToFileURL(path.resolve(__dirname, '../webgpu.mjs')).href;
   const shaderURL = pathToFileURL(path.resolve(__dirname, '../src/webgpu/gaussian-shaders.mjs')).href;
+  const packedURL = pathToFileURL(path.resolve(__dirname, '../src/gaussian-packed-chunk.mjs')).href;
   fs.writeFileSync(filename, `<!doctype html><script type="module">
   import { createGaussianSplatRenderer, createGaussianContourResolve, decodeGaussianPly, gaussianSplatWorld } from ${JSON.stringify(moduleURL)};
   import { mergeDepthShader, mergeTile } from ${JSON.stringify(shaderURL)};
+  import { encodePackedGaussianChunk } from ${JSON.stringify(packedURL)};
   const checkMerge = ${checkMerge.toString()};
   window.run = (${fixture.toString()})({ createGaussianSplatRenderer, createGaussianContourResolve, decodeGaussianPly,
-    gaussianSplatWorld, checkMerge, mergeDepthShader, mergeTile });
+    gaussianSplatWorld, checkMerge, mergeDepthShader, mergeTile, encodePackedGaussianChunk });
   </script>`);
   const chrome = spawn(process.env.INK_TEST_WEBGPU, ['--headless', '--no-first-run', '--disable-background-networking',
     '--allow-file-access-from-files', '--enable-unsafe-webgpu', '--remote-debugging-port=0',
@@ -60,7 +62,7 @@ test('WebGPU keeps a multi-tile Gaussian order deterministic after offscreen cul
   assert.equal(response.error, undefined, JSON.stringify(response.error));
   assert.equal(response.result.exceptionDetails, undefined, JSON.stringify(response.result.exceptionDetails));
   const { first, empty, rasterOnly, edge, small, repeated, alternate, split, filtered, exact, projected, local, trimmed, resident,
-    contours, merge, validation } = response.result.result.value;
+    contours, merge, packed, validation } = response.result.result.value;
   assert.equal(validation, null);
   assert.equal(first.profile.visible, 692);
   assert.equal(first.profile.sortCapacity, 1024);
@@ -93,6 +95,8 @@ test('WebGPU keeps a multi-tile Gaussian order deterministic after offscreen cul
   assert.deepEqual(alternate.pixel, first.pixel);
   assert.deepEqual(split.pixel, first.pixel);
   assert.equal(split.profile.visible, first.profile.visible);
+  assert.equal(packed.profile.visible, split.profile.visible);
+  assert.deepEqual(packed.pixel, split.pixel);
   assert.equal(merge.checkedKeys, 3639);
   assert.equal(merge.initial.profile.staticOrderReused, false);
   assert.equal(merge.cached.profile.staticOrderReused, true);
@@ -156,7 +160,7 @@ test('WebGPU keeps a multi-tile Gaussian order deterministic after offscreen cul
 });
 
 async function fixture({ createGaussianSplatRenderer, createGaussianContourResolve, decodeGaussianPly, gaussianSplatWorld,
-  checkMerge, mergeDepthShader, mergeTile }) {
+  checkMerge, mergeDepthShader, mergeTile, encodePackedGaussianChunk }) {
   const adapter = await navigator.gpu.requestAdapter();
   const requiredFeatures = adapter.features.has('timestamp-query') ? ['timestamp-query'] : [];
   const device = await adapter.requestDevice({ requiredFeatures });
@@ -203,6 +207,11 @@ async function fixture({ createGaussianSplatRenderer, createGaussianContourResol
   const front = renderer.uploadChunk(dense.data.slice(0, 400 * 16), { order: 5 });
   const rear = renderer.uploadChunk(dense.data.slice(400 * 16), { order: 9 });
   const split = await capture(cameraTarget, false, 32, [rear, front]);
+  const compressed = renderer.uploadPackedChunk(encodePackedGaussianChunk(dense.data.slice(400*16)), {
+    count:dense.count-400, order:9
+  });
+  const packed = await capture(cameraTarget,false,32,[compressed,front]);
+  compressed.dispose();
   front.dispose();
   rear.dispose();
   const sceneryRows = new Float32Array(4096 * 16);
@@ -403,7 +412,7 @@ fn adaptPoint(point: Point, order: u32) -> Point {
   readback.destroy();
   image.destroy();
   return { first, empty, rasterOnly, edge, small, repeated, alternate, split, filtered, exact, projected, local, trimmed, resident,
-    contours, merge, validation: error ? error.message : null };
+    contours, merge, packed, validation: error ? error.message : null };
 }
 
 async function checkMerge(device, code, mergeTile) {

@@ -73,7 +73,38 @@ fn perspectiveEllipse(center: vec3f, cov: mat3x3f, variance: f32, rgb: u32, alph
 }
 `;
 
-export const projectionShader = (ray = false, local = false, contours = false, adapter, art = contours) =>
+const packedPointReader = /* wgsl */ `
+struct Chunk {
+  identity: vec4u,
+  origin: vec4f,
+  step: vec4f,
+  records: array<vec4u>,
+}
+fn loadPoint(index: u32) -> Point {
+  let record = chunk.records[index];
+  let tag = record.w >> 24u;
+  if (tag == 255u) {
+    let offset = chunk.identity.z + 3u * chunk.identity.w + 4u * record.x;
+    return Point(bitcast<vec4f>(chunk.records[offset]), bitcast<vec4f>(chunk.records[offset+1u]),
+      bitcast<vec4f>(chunk.records[offset+2u]), bitcast<vec4f>(chunk.records[offset+3u]));
+  }
+  var position = bitcast<vec3f>(record.xyz);
+  var pigment = record.w & 0xffffffu;
+  var shape = tag;
+  if (tag == 254u) {
+    let cell = vec3f(vec3u(record.x & 65535u, record.x >> 16u, record.y & 65535u));
+    position = fma(cell,chunk.step.xyz,chunk.origin.xyz);
+    pigment = record.z;
+    shape = record.y >> 16u;
+  }
+  let offset = chunk.identity.z + 3u * shape;
+  let a = bitcast<vec4f>(chunk.records[offset]);
+  return Point(vec4f(position,a.x),vec4f(a.yzw,f32(pigment)),
+    bitcast<vec4f>(chunk.records[offset+1u]),bitcast<vec4f>(chunk.records[offset+2u]));
+}
+`;
+
+export const projectionShader = (ray = false, local = false, contours = false, adapter, art = contours, packed = false) =>
   camera(ray, local, contours, art) + (ray ? perspective(local) : '') + /* wgsl */ `
 struct Point {
   position: vec4f,
@@ -82,10 +113,10 @@ struct Point {
   extra: vec4f,
 }
 ${adapter?.shader ?? ''}
-struct Chunk {
+${packed ? packedPointReader : `struct Chunk {
   identity: vec4u,
   points: array<Point>,
-}
+}`}
 @group(0) @binding(1) var<storage, read> chunk: Chunk;
 @group(0) @binding(2) var<storage, read_write> ellipses: array<Ellipse>;
 @group(0) @binding(3) var<storage, read_write> keys: array<vec4u>;
@@ -191,7 +222,7 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
   var depth: f32;
   var ellipse: Ellipse;
   if (id.x < chunk.identity.z) {
-    var point = chunk.points[id.x];
+    var point = ${packed ? 'loadPoint(id.x)' : 'chunk.points[id.x]'};
     ${adapter ? 'point = adaptPoint(point, chunk.identity.x);' : ''}
     let xyz = (camera.view * vec4f(point.position.xyz, 1.0)).xyz;
     depth = -xyz.z;

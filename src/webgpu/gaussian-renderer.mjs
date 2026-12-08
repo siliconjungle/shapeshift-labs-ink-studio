@@ -1,6 +1,7 @@
 import { gaussianFilter } from '../webgl/gaussian-filter.mjs';
 import { createSelectiveDraw, transparencySettings } from './selective-transparency.mjs';
 import { makeCamera } from '../webgl/view.mjs';
+import { inspectPackedGaussianChunk } from '../gaussian-packed-chunk.mjs';
 import { sortTile, mergeTile, projectionShader, dispatchShader, sortingShader, mergeDepthShader,
   rasterShader, resolveShader } from './gaussian-shaders.mjs';
 
@@ -99,6 +100,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
   ]);
   const projectPipeline = (label, ray, local, contour) =>
     compute(label, shader(label, projectionShader(ray, local, contour, pointAdapter, artCamera)));
+  const packedProjects = new Map();
   const [projection, rayProjection, localProjection, localRayProjection, prepare, seed, crossTile, finishTile,
     affineDraw, exactDraw, resolve, selectiveDraw, contourProject, contourDraw, mergeDepth] = await Promise.all([
     projectPipeline('Gaussian project and compact', false, false, false),
@@ -201,6 +203,33 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     }
   }
 
+  function uploadPackedChunk(data, { count, order = 0, footprints = false } = {}) {
+    assertOpen();
+    const began = performance.now();
+    if (!Number.isInteger(order) || order < 0 || order > 0xffffffff || typeof footprints !== 'boolean')
+      throw new TypeError('Supply an unsigned packed Gaussian chunk order');
+    const { shapes } = inspectPackedGaussianChunk(data,count);
+    const bytes = data.byteLength;
+    if (count > maxSplats || bytes > maxStorage) throw new RangeError('Packed Gaussian chunk exceeds the WebGPU device limit');
+    const points = buffer('Packed resident Gaussian chunk', bytes, usage.STORAGE | usage.COPY_DST);
+    try {
+      queue.writeBuffer(points, 0, data);
+      queue.writeBuffer(points, 0, Uint32Array.of(order, Number(footprints), count, shapes));
+      const cpuMs = performance.now() - began;
+      const handle = Object.freeze({ count, order, bytes, cpuMs, dispose() {
+        if (chunks.delete(handle)) {
+          invalidateProjection(handle);
+          points.destroy();
+        }
+      } });
+      chunks.set(handle, { points, footprints, count, packed: true });
+      return handle;
+    } catch (error) {
+      points.destroy();
+      throw error;
+    }
+  }
+
   function invalidateProjection(handle) {
     if (work?.projected?.includes(handle)) work.projected = null;
     if (work?.split?.retained?.includes(handle)) work.split.retained = null;
@@ -210,7 +239,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     assertOpen();
     const slot = chunks.get(handle);
     const count = data?.length / 16;
-    if (!slot || !(data instanceof Float32Array) || !Number.isInteger(count) || count > slot.capacity)
+    if (!slot || slot.packed || !(data instanceof Float32Array) || !Number.isInteger(count) || count > slot.capacity)
       throw new TypeError('Supply packed Gaussian records that fit the resident allocation');
     invalidateProjection(handle);
     if (count) queue.writeBuffer(slot.points, gaussianChunkBytes(0), data);
@@ -332,20 +361,32 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     } : {};
   }
 
-  function encodeProjection(encoder, workspace, handles, project, timing) {
+  function encodeProjection(encoder, workspace, handles, project, packedProject, timing) {
     encoder.clearBuffer(workspace.draw);
     const visibility = encoder.beginComputePass({ label: 'Project and cull', ...timing });
-    visibility.setPipeline(project);
-    for (const handle of handles) {
-      if (!handle.count) continue;
+    function dispatch(handle, chunk, pipeline) {
       let binding = workspace.bindings.get(handle);
       if (!binding) {
-        binding = group(project, camera, chunks.get(handle).points, workspace.ellipses, workspace.keys, workspace.draw,
+        binding = group(pipeline, camera, chunk.points, workspace.ellipses, workspace.keys, workspace.draw,
           ...(adapterUniforms ? [adapterUniforms] : []), ...adapterBindings);
         workspace.bindings.set(handle, binding);
       }
       visibility.setBindGroup(0, binding);
       visibility.dispatchWorkgroups(Math.ceil(handle.count / (sortTile / 2)));
+    }
+    // Depth ties use the chunk and source IDs, so dispatch order is free to
+    // group storage layouts and avoid alternating pipelines.
+    visibility.setPipeline(project);
+    for (const handle of handles) {
+      const chunk = chunks.get(handle);
+      if (handle.count && !chunk.packed) dispatch(handle, chunk, project);
+    }
+    if (packedProject) {
+      visibility.setPipeline(packedProject);
+      for (const handle of handles) {
+        const chunk = chunks.get(handle);
+        if (handle.count && chunk.packed) dispatch(handle, chunk, packedProject);
+      }
     }
     visibility.setPipeline(prepare);
     visibility.setBindGroup(0, workspace.prepare);
@@ -398,7 +439,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     if (!Array.isArray(handles)) throw new TypeError('Expected an array of resident Gaussian chunks');
     const atlas = frame.footprintAtlas===undefined ? emptyAtlas : atlases.get(frame.footprintAtlas);
     if (!atlas) throw new TypeError('Draw needs a resident footprint atlas from this renderer');
-    let input = 0, movingCount = 0;
+    let input = 0, movingCount = 0, hasPacked = false;
     const orders = new Set();
     for (const handle of handles) {
       const chunk = chunks.get(handle);
@@ -408,6 +449,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
         throw new TypeError('Drawing custom footprints needs their atlas');
       orders.add(handle.order);
       input += handle.count;
+      hasPacked ||= chunk.packed === true;
       if (chunk.transient) movingCount += handle.count;
     }
     if (input > maxSplats) throw new RangeError('Draw exceeds this WebGPU Gaussian renderer’s splat limit');
@@ -434,6 +476,13 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     const workspace = workFor(input, ray, local, contour);
     const { draw } = workspace;
     const project = contour ? contourProject : local ? (ray ? localRayProjection : localProjection) : (ray ? rayProjection : projection);
+    let packedProject = hasPacked && packedProjects.get(project);
+    if (hasPacked && !packedProject) {
+      const label = 'Project packed Gaussian scenery';
+      const module = shader(label, projectionShader(ray, local, contour, pointAdapter, artCamera, true));
+      packedProject = device.createComputePipeline({ label, layout:'auto', compute:{ module, entryPoint:'main' } });
+      packedProjects.set(project,packedProject);
+    }
     const [r,g,b] = frame.background ?? world.bg;
     const background = [r/255,g/255,b/255,1];
     if (local && frame.opaqueSurface === target)
@@ -480,9 +529,9 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
         staticOrderReused = sameHandles(split.retained, scenery);
         if (!staticOrderReused) {
           split.retained = null;
-          encodeProjection(computeEncoder, split.scenery, scenery, project, timestamps(frame.profile, 0, null));
+          encodeProjection(computeEncoder, split.scenery, scenery, project, packedProject, timestamps(frame.profile, 0, null));
         }
-        encodeProjection(computeEncoder, split.moving, moving, project, timestamps(frame.profile, staticOrderReused ? 0 : null, 1));
+        encodeProjection(computeEncoder, split.moving, moving, project, packedProject, timestamps(frame.profile, staticOrderReused ? 0 : null, 1));
         if (!staticOrderReused) encodeSort(computeEncoder, split.scenery, timestamps(frame.profile, 2, null));
         encodeSort(computeEncoder, split.moving, staticOrderReused ? timestamps(frame.profile, 2, null) : {});
         const merge = computeEncoder.beginComputePass({ label: 'Merge Gaussian depth runs', ...timestamps(frame.profile, null, 3) });
@@ -493,7 +542,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
         retained = scenery;
       } else {
         if (workspace.split) workspace.split.retained = null;
-        encodeProjection(computeEncoder, workspace, handles, project, timestamps(frame.profile, 0));
+        encodeProjection(computeEncoder, workspace, handles, project, packedProject, timestamps(frame.profile, 0));
         encodeSort(computeEncoder, workspace, timestamps(frame.profile, 2));
       }
       if (!pointAdapter) {
@@ -603,5 +652,5 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     query?.destroy();
     resolved?.destroy();
   }
-  return Object.freeze({ setWorld, render, uploadChunk, updateChunk, createFootprintAtlas, renderChunks, dispose, format, maxSplats, timestamps: timed });
+  return Object.freeze({ setWorld, render, uploadChunk, uploadPackedChunk, updateChunk, createFootprintAtlas, renderChunks, dispose, format, maxSplats, timestamps: timed });
 }

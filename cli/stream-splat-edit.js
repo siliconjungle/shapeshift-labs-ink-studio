@@ -49,11 +49,12 @@ const read = (file, size = maxFile) => JSON.parse(readBytes(file, size));
 function config(input) {
   if (!fields(input, ['cellSize','voxelSizes','encoding','lossless']))
     throw new TypeError('Editable packs need recorded cell size and voxel tiers');
-  const { cellSize, voxelSizes, encoding = 'raw', lossless = encoding === 'irc1' } = input;
+  const { cellSize, voxelSizes, encoding = 'raw', lossless = encoding !== 'raw' } = input;
   if (!range(cellSize, .00001, 1e6) || !Array.isArray(voxelSizes) || !integer(voxelSizes.length, 1, 16) ||
       voxelSizes.at(-1) !== 0 || !voxelSizes.slice(0,-1).every((n,i) => range(n,.000001,1e6) &&
         (!i || Number.isInteger(voxelSizes[i-1]/n) && voxelSizes[i-1]/n >= 2)) ||
-      !['raw','irc1'].includes(encoding) || typeof lossless !== 'boolean' || lossless && encoding !== 'irc1')
+      !['raw','irc1','gpu1'].includes(encoding) || typeof lossless !== 'boolean' ||
+      (lossless && encoding === 'raw') || (!lossless && encoding === 'gpu1'))
     throw new RangeError('Invalid edit grid, nested voxel tiers, or encoding');
   return { cellSize, voxelSizes: voxelSizes.slice(), encoding, lossless };
 }
