@@ -155,10 +155,19 @@ active rows. The stable order ID and allocation are reused. The method returns
 the number of splat bytes written. Pass an empty `Float32Array` to hide the
 chunk while retaining the buffer for a later update.
 
+The renderer retains the last projection and depth order for the built-in
+projection path. A draw can reuse them when its projection settings, active
+chunks, and uploaded camera values match. Writing a selected chunk invalidates
+the result. Writing a chunk outside the last draw leaves it reusable. Each
+draw still rasterizes to its requested target. Custom point adapters project
+on every draw because they may read caller-owned textures that change in place.
+
 Request `profile: true` for a diagnostic frame. It reads back the count and
 optional timestamps. `sortCapacity` is the active padded count in the sort.
 The report lists the cloud bytes uploaded since the previous frame and the
-camera bytes separately with CPU enqueue timings. On a device created with
+camera bytes separately with CPU enqueue timings. A `projectionReused` frame
+reports zero camera upload bytes and zero time for the skipped GPU passes.
+On a device created with
 `timestamp-query`, `gpuMs` gives distinct timings for projection and culling,
 sorting, and the raster pass including fragment shading and blending. Devices
 without timestamps return `gpuMs: null` with the same counts and upload data.
