@@ -155,6 +155,16 @@ active rows. The stable order ID and allocation are reused. The method returns
 the number of splat bytes written. Pass an empty `Float32Array` to hide the
 chunk while retaining the buffer for a later update.
 
+Pass `transient: true` to `uploadChunk` for chunks that move independently
+of the scenery. At a fixed view, the renderer can retain the scenery's
+projection and depth order, sort the transient chunks, and merge the two
+runs on the GPU. This path covers the built-in affine renderer and Colored
+Contours with at least 4,096 scenery splats and a transient input at most a
+quarter as large. Chunk order and source-row order break ties in both the
+merge and the full sort. Camera changes use the full sort, and writes to a
+scenery chunk invalidate its retained run. Profiling reports
+`staticOrderReused` when the merge uses the retained run.
+
 The renderer retains the last projection and depth order for the built-in
 projection path. A draw can reuse them when its projection settings, active
 chunks, and uploaded camera values match. Writing a selected chunk invalidates

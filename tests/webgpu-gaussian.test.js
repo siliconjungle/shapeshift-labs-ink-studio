@@ -16,9 +16,13 @@ test('WebGPU keeps a multi-tile Gaussian order deterministic after offscreen cul
   const filename = path.join(temp, 'fixture.html');
   const url = pathToFileURL(filename).href;
   const moduleURL = pathToFileURL(path.resolve(__dirname, '../webgpu.mjs')).href;
+  const shaderURL = pathToFileURL(path.resolve(__dirname, '../src/webgpu/gaussian-shaders.mjs')).href;
   fs.writeFileSync(filename, `<!doctype html><script type="module">
   import { createGaussianSplatRenderer, createGaussianContourResolve, decodeGaussianPly, gaussianSplatWorld } from ${JSON.stringify(moduleURL)};
-  window.run = (${fixture.toString()})({ createGaussianSplatRenderer, createGaussianContourResolve, decodeGaussianPly, gaussianSplatWorld });
+  import { mergeDepthShader, mergeTile } from ${JSON.stringify(shaderURL)};
+  const checkMerge = ${checkMerge.toString()};
+  window.run = (${fixture.toString()})({ createGaussianSplatRenderer, createGaussianContourResolve, decodeGaussianPly,
+    gaussianSplatWorld, checkMerge, mergeDepthShader, mergeTile });
   </script>`);
   const chrome = spawn(process.env.INK_TEST_WEBGPU, ['--headless', '--no-first-run', '--disable-background-networking',
     '--allow-file-access-from-files', '--enable-unsafe-webgpu', '--remote-debugging-port=0',
@@ -56,7 +60,7 @@ test('WebGPU keeps a multi-tile Gaussian order deterministic after offscreen cul
   assert.equal(response.error, undefined, JSON.stringify(response.error));
   assert.equal(response.result.exceptionDetails, undefined, JSON.stringify(response.result.exceptionDetails));
   const { first, empty, rasterOnly, edge, small, repeated, alternate, split, filtered, exact, projected, local, trimmed, resident,
-    contours, validation } = response.result.result.value;
+    contours, merge, validation } = response.result.result.value;
   assert.equal(validation, null);
   assert.equal(first.profile.visible, 692);
   assert.equal(first.profile.sortCapacity, 1024);
@@ -89,6 +93,15 @@ test('WebGPU keeps a multi-tile Gaussian order deterministic after offscreen cul
   assert.deepEqual(alternate.pixel, first.pixel);
   assert.deepEqual(split.pixel, first.pixel);
   assert.equal(split.profile.visible, first.profile.visible);
+  assert.equal(merge.checkedKeys, 3639);
+  assert.equal(merge.initial.profile.staticOrderReused, false);
+  assert.equal(merge.cached.profile.staticOrderReused, true);
+  assert.equal(merge.cached.profile.visible, merge.full.profile.visible);
+  assert.deepEqual(merge.cached.pixel, merge.full.pixel);
+  assert.equal(merge.sceneryEdit.profile.staticOrderReused, false);
+  assert.equal(merge.hiddenTransient.profile.staticOrderReused, true);
+  assert.equal(merge.hiddenTransient.profile.visible, merge.sceneryEdit.profile.visible - 1);
+  assert.equal(merge.cameraMove.profile.staticOrderReused, false);
   assert.equal(resident.rejectedOverflow, true);
   assert.equal(resident.bytesWritten, 64);
   assert.equal(resident.initial.profile.visible, 2);
@@ -140,7 +153,8 @@ test('WebGPU keeps a multi-tile Gaussian order deterministic after offscreen cul
   assert(contours.rejectsMismatchedTargets);
 });
 
-async function fixture({ createGaussianSplatRenderer, createGaussianContourResolve, decodeGaussianPly, gaussianSplatWorld }) {
+async function fixture({ createGaussianSplatRenderer, createGaussianContourResolve, decodeGaussianPly, gaussianSplatWorld,
+  checkMerge, mergeDepthShader, mergeTile }) {
   const adapter = await navigator.gpu.requestAdapter();
   const requiredFeatures = adapter.features.has('timestamp-query') ? ['timestamp-query'] : [];
   const device = await adapter.requestDevice({ requiredFeatures });
@@ -189,6 +203,31 @@ async function fixture({ createGaussianSplatRenderer, createGaussianContourResol
   const split = await capture(cameraTarget, false, 32, [rear, front]);
   front.dispose();
   rear.dispose();
+  const sceneryRows = new Float32Array(4096 * 16);
+  sceneryRows.set(dense.data);
+  const scenery = renderer.uploadChunk(sceneryRows, { order: 3 });
+  const transientRows = world([row(0, 2, red)]).data;
+  const transient = renderer.uploadChunk(transientRows, { order: 9, transient: true });
+  await capture(cameraTarget, false, 32, [transient, scenery]);
+  renderer.updateChunk(transient, transientRows);
+  const merge = { initial: await capture(cameraTarget, false, 32, [transient, scenery]) };
+  transientRows[7] = 0x00ff00;
+  renderer.updateChunk(transient, transientRows);
+  merge.cached = await capture(cameraTarget, false, 32, [transient, scenery]);
+  const unpartitioned = renderer.uploadChunk(transientRows, { order: 9 });
+  merge.full = await capture(cameraTarget, false, 32, [scenery, unpartitioned]);
+  unpartitioned.dispose();
+  await capture(cameraTarget, false, 32, [scenery, transient]);
+  sceneryRows[3] = 0;
+  renderer.updateChunk(scenery, sceneryRows);
+  merge.sceneryEdit = await capture(cameraTarget, false, 32, [scenery, transient]);
+  transientRows[0] = 80;
+  renderer.updateChunk(transient, transientRows);
+  merge.hiddenTransient = await capture(cameraTarget, false, 32, [scenery, transient]);
+  merge.cameraMove = await capture([.2, 0, 0], false, 32, [scenery, transient]);
+  scenery.dispose();
+  transient.dispose();
+  merge.checkedKeys = await checkMerge(device, mergeDepthShader, mergeTile);
   const colors = world([row(0, 2, red), row(0, 2, blue)]).data;
   const active = renderer.uploadChunk(colors, { order: 5, capacity: 512 });
   const other = renderer.uploadChunk(colors.slice(0, 16), { order: 5 });
@@ -335,5 +374,60 @@ fn adaptPoint(point: Point, order: u32) -> Point {
   readback.destroy();
   image.destroy();
   return { first, empty, rasterOnly, edge, small, repeated, alternate, split, filtered, exact, projected, local, trimmed, resident,
-    contours, validation: error ? error.message : null };
+    contours, merge, validation: error ? error.message : null };
+}
+
+async function checkMerge(device, code, mergeTile) {
+  const module = device.createShaderModule({ code });
+  const pipeline = await device.createComputePipelineAsync({ layout: 'auto', compute: { module, entryPoint: 'main' } });
+  const compare = (a, b) => b[0] - a[0] || a[1] - b[1] || a[2] - b[2];
+  const keys = (n, chunks) => Array.from({ length: n }, (_, i) =>
+    [0x40400000 + (i * 7) % 13, chunks[i % chunks.length], Math.floor(i / chunks.length), n - i - 1]).sort(compare);
+  let checked = 0;
+  for (const [left, right] of [[2301, 123], [553, 0], [0, 141], [16, 505], [0, 0]]) {
+    const scenery = keys(left, [2, 5, 7]), moving = keys(right, [0, 3, 6, 8]);
+    const offset = Math.ceil(left / 32) * 32;
+    const expected = [...scenery, ...moving.map(([depth, chunk, row, slot]) => [depth, chunk, row, slot + offset])].sort(compare);
+    const owned = [];
+    function buffer(data, usage, size = data?.byteLength || 16) {
+      const result = device.createBuffer({ size, usage, mappedAtCreation: !!data });
+      if (data) {
+        new Uint32Array(result.getMappedRange()).set(data);
+        result.unmap();
+      }
+      owned.push(result);
+      return result;
+    }
+    try {
+      const usage = GPUBufferUsage;
+      const size = Math.max(1, left + right) * 16;
+      const output = buffer(null, usage.STORAGE | usage.COPY_SRC, size);
+      const draw = buffer(null, usage.STORAGE | usage.COPY_SRC, 16);
+      const readback = buffer(null, usage.MAP_READ | usage.COPY_DST, size + 16);
+      const resources = [buffer(Uint32Array.from(scenery.flat()), usage.STORAGE),
+        buffer(Uint32Array.from(moving.flat()), usage.STORAGE), buffer(Uint32Array.of(4,left,0,0), usage.STORAGE),
+        buffer(Uint32Array.of(4,right,0,0), usage.STORAGE), output, draw,
+        buffer(Uint32Array.of(offset,0,0,0), usage.UNIFORM)];
+      const group = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0),
+        entries: resources.map((buffer, binding) => ({ binding, resource: { buffer } })) });
+      const encoder = device.createCommandEncoder();
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(0, group);
+      pass.dispatchWorkgroups(Math.max(1, Math.ceil((left + right) / mergeTile)));
+      pass.end();
+      encoder.copyBufferToBuffer(draw, 0, readback, 0, 16);
+      encoder.copyBufferToBuffer(output, 0, readback, 16, size);
+      device.queue.submit([encoder.finish()]);
+      await readback.mapAsync(GPUMapMode.READ);
+      const words = new Uint32Array(readback.getMappedRange());
+      if (words[0] !== 4 || words[1] !== expected.length || expected.flat().some((word, i) => word !== words[4 + i]))
+        throw new Error('GPU depth merge differs from full order for ' + left + ' scenery and ' + right + ' moving keys');
+      checked += expected.length;
+      readback.unmap();
+    } finally {
+      for (const resource of owned) resource.destroy();
+    }
+  }
+  return checked;
 }

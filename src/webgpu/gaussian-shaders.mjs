@@ -234,18 +234,21 @@ fn main() {
 }
 `;
 
-export const sortingShader = /* wgsl */ `
+const depthOrder = /* wgsl */ `
+// Positive f32 depth has the same order as its unsigned bits. Chunk order
+// and source row form a unique, stable tie break across every partition.
+fn precedes(a: vec4u, b: vec4u) -> bool {
+  return a.x > b.x || (a.x == b.x && (a.y < b.y || (a.y == b.y && a.z < b.z)));
+}
+`;
+
+export const sortingShader = depthOrder + /* wgsl */ `
 struct Stage { span: u32, stride: u32, padding: vec2u }
 @group(0) @binding(0) var<storage, read_write> keys: array<vec4u>;
 @group(0) @binding(1) var<storage, read> draw: array<u32, 4>;
 @group(0) @binding(2) var<uniform> stage: Stage;
 var<workgroup> tile: array<vec4u, ${sortTile}>;
 
-// Positive f32 depth has the same order as its unsigned bits. Empty lanes
-// carry zero and sort behind every visible sample.
-fn precedes(a: vec4u, b: vec4u) -> bool {
-  return a.x > b.x || (a.x == b.x && (a.y < b.y || (a.y == b.y && a.z < b.z)));
-}
 fn firstOfPair(thread: u32, stride: u32) -> u32 {
   return (thread / stride) * (stride * 2u) + thread % stride;
 }
@@ -306,6 +309,51 @@ fn finishTile(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_ind
   }
   keys[base + lane] = tile[lane];
   keys[base + second] = tile[second];
+}
+`;
+
+const keysPerLane = 8;
+export const mergeTile = lanes * keysPerLane;
+export const mergeDepthShader = depthOrder + /* wgsl */ `
+@group(0) @binding(0) var<storage, read> scenery: array<vec4u>;
+@group(0) @binding(1) var<storage, read> moving: array<vec4u>;
+@group(0) @binding(2) var<storage, read> sceneryDraw: array<u32, 4>;
+@group(0) @binding(3) var<storage, read> movingDraw: array<u32, 4>;
+@group(0) @binding(4) var<storage, read_write> merged: array<vec4u>;
+@group(0) @binding(5) var<storage, read_write> draw: vec4u;
+@group(0) @binding(6) var<uniform> offsets: vec4u;
+
+@compute @workgroup_size(${lanes})
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  let left = sceneryDraw[1];
+  let right = movingDraw[1];
+  let total = left + right;
+  if (id.x == 0u) { draw = vec4u(4u, total, 0u, 0u); }
+  let start = id.x * ${keysPerLane}u;
+  if (start >= total) { return; }
+
+  // Find the prefix of each sorted run preceding this lane's output range.
+  // The same comparator used to sort each run assigns ties to the same row.
+  var lo = start - min(start, right);
+  var hi = min(start, left);
+  while (lo < hi) {
+    let mid = (lo + hi) / 2u;
+    if (precedes(scenery[mid], moving[start - mid - 1u])) { lo = mid + 1u; }
+    else { hi = mid; }
+  }
+  var a = lo;
+  var b = start - lo;
+  for (var outputIndex = start; outputIndex < min(start + ${keysPerLane}u, total); outputIndex++) {
+    if (b >= right || (a < left && precedes(scenery[a], moving[b]))) {
+      merged[outputIndex] = scenery[a];
+      a++;
+    } else {
+      var key = moving[b];
+      key.w += offsets.x;
+      merged[outputIndex] = key;
+      b++;
+    }
+  }
 }
 `;
 
