@@ -1,6 +1,30 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { KIT: K, makeBuilder, makeSculpt } = require('..').load();
+
+test('tube group bounds preserve signed distances across tapered segments', () => {
+  const S = makeSculpt(makeBuilder(5));
+  // A descending branch doubles back across the same region as earlier segments.
+  const points = Array.from({ length: 27 }, (_, i) => [i < 14 ? i : 26 - i, i / 12, Math.sin(i * .6)]);
+  const lengths = points.slice(1).map((p, i) => Math.hypot(...p.map((v, axis) => v - points[i][axis])));
+  const arc = lengths.reduce((sum, length) => [...sum, sum.at(-1) + length], [0]);
+  const radius = t => .1 + .6 * Math.sin(t * Math.PI) ** 2;
+  const tube = S.tube(points, radius, undefined, {}, { hold: true });
+  const unbounded = point => points.slice(1).reduce((best, end, i) => {
+    const start = points[i], axis = end.map((v, j) => v - start[j]), delta = point.map((v, j) => v - start[j]);
+    const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    const t = Math.max(0, Math.min(1, dot(axis, delta) / dot(axis, axis)));
+    const first = radius(arc[i] / arc.at(-1)), last = radius(arc[i + 1] / arc.at(-1));
+    return Math.min(best, Math.hypot(...delta.map((v, j) => v - axis[j] * t)) - (first + (last - first) * t));
+  }, 1e9);
+  for (let i = 0; i < points.length; i++) {
+    const [x, y, z] = points[i];
+    for (const offset of [-10, -1, -.12, 0, .12, 1, 10]) {
+      const point = [x + offset * .11, y - offset * .25, z + offset];
+      assert.equal(tube.sd(...point), unbounded(point));
+    }
+  }
+});
 const { forms, grammar } = K.procedural;
 const close = (a, b, error = 1e-7) => assert(Math.abs(a - b) < error, a + ' differs from ' + b);
 
