@@ -1,6 +1,7 @@
 import * as sharedLookup from '../pixel-palette-lookup.js';
 
 const paletteLookup = sharedLookup.default ?? globalThis[Symbol.for('ink-studio.pixel-palette-lookup')];
+const stablePaletteResolves = 8;
 const shader = lookup => /* wgsl */ `
 struct Palette {
   settings: vec4f,
@@ -123,7 +124,7 @@ export async function createGaussianContourResolve(device, { format = 'rgba8unor
   const palette = device.createBuffer({ label: 'Contour palette', size: bytes.byteLength,
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   const lastColors = new Uint32Array(maxColors);
-  let lastCount = 0, current, lookup, lookupView, disposed = false;
+  let lastCount = 0, colorUses = 0, current, lookup, lookupView, disposed = false;
 
   return {
     resolve(output, { high, depth, native, nativeDepth }, { colors, grade, dither = .35, ao = 0, reach = 1 } = {}) {
@@ -144,8 +145,6 @@ export async function createGaussianContourResolve(device, { format = 'rgba8unor
         throw new TypeError('Supply a palette, optional RGB grading, and finite contour resolve settings');
 
       bytes.set([count, dither, ao, reach]);
-      const useLookup = count >= paletteLookup.minColors;
-      const pipeline = useLookup ? accelerated : direct;
       let paletteChanged = count !== lastCount;
       for (let i = 0; i < count; i++) {
         const hex = colors[i] & 0xffffff, base = i * 4 + 4, mapped = base + maxColors * 4;
@@ -156,17 +155,22 @@ export async function createGaussianContourResolve(device, { format = 'rgba8unor
         bytes.set([(hex >>> 16 & 255) / 255, (hex >>> 8 & 255) / 255, (hex & 255) / 255], base);
         for (let rgb = 0; rgb < 3; rgb++) bytes[mapped + rgb] = grade ? grade[i * 3 + rgb] : bytes[base + rgb];
       }
+      lastCount = count;
+      // A palette that is being edited or animated can use the direct shader
+      // until its matching colors are reused enough to justify compiling them.
+      colorUses = paletteChanged ? 1 : Math.min(colorUses + 1, stablePaletteResolves + 1);
+      const useLookup = count >= paletteLookup.minColors && colorUses >= stablePaletteResolves;
+      const pipeline = useLookup ? accelerated : direct;
       if (useLookup && !lookup) {
         lookup = device.createTexture({ label: 'Contour palette shortlist', size: [paletteLookup.width, paletteLookup.height],
           format: 'rgba8uint', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
         lookupView = lookup.createView();
       }
-      if (useLookup && paletteChanged) {
+      if (useLookup && colorUses === stablePaletteResolves) {
         const table = paletteLookup.compile(lastColors, count);
         device.queue.writeTexture({ texture: lookup }, table.texels, { bytesPerRow: table.width * 4 },
           { width: table.width, height: table.height });
       }
-      lastCount = count;
       const textures = [high, depth, native, nativeDepth];
       if (!current || pipeline !== current.pipeline || textures.some((texture, i) => texture !== current.textures[i])) {
         const [highView, depthView, nativeView, nativeDepthView] = textures.map(texture => texture.createView({ mipLevelCount: 1 }));
