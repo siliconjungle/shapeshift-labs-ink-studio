@@ -1,6 +1,24 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const look = require('../src/pixel-look.js');
+const { compile } = require('../src/pixel-palette-lookup.js');
+
+test('the contour lookup preserves cell boundaries, palette order and the solid search', () => {
+  const colors = [0, 0, 0x060000, 0x000600, 0x000006, 0x060600, 0x060006, 0x000606, 0x060606, 0xffffff];
+  const { texels } = compile(colors);
+  const cell = (r, g, b, solid) => texels.slice(4 * (r + 32 * g + 1024 * b + (solid ? 32768 : 0)),
+    4 * (r + 32 * g + 1024 * b + (solid ? 32768 : 0)) + 4);
+  assert.deepEqual([...cell(0, 0, 0, false)], [255, 255, 255, 255]);
+  assert.deepEqual([...cell(31, 31, 31, false)], [9, 255, 255, 255]);
+
+  const edge = compile([0, 0, 0xffffff]).texels;
+  assert.equal(edge[0], 0);
+  assert.equal(edge[32768 * 4], 1);
+  for (const solid of [false, true]) {
+    const boundary = 4 * (16 + 32 * 16 + 1024 * 16 + (solid ? 32768 : 0));
+    assert.deepEqual([...edge.slice(boundary, boundary + 4)], [solid ? 1 : 0, 2, 255, 255]);
+  }
+});
 
 test('contours retain green, violet and warm bone hues without black ink', () => {
   for (const body of [[0.18, 0.65, 0.12], [0.62, 0.19, 0.78], [0.9, 0.78, 0.51]]) {
