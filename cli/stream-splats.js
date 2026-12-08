@@ -30,7 +30,7 @@ function packingOptions(opt) {
       opt.encoding!==undefined&&typeof opt.encoding!=='string')
     throw new TypeError('Legacy indexing needs --cell-size and --voxels, with optional --encoding');
   const encoding=opt.encoding??'raw';
-  return {cellSize:Number(opt['cell-size']),voxelSizes:opt.voxels.split(',').map(Number),encoding,lossless:encoding==='irc1'};
+  return {cellSize:Number(opt['cell-size']),voxelSizes:opt.voxels.split(',').map(Number),encoding,lossless:encoding!=='raw'};
 }
 
 function metadata(manifest) {

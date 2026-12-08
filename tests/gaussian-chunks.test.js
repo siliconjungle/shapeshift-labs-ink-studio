@@ -2,6 +2,59 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const ink = require('..');
 
+test('packed Gaussian chunks preserve grid points, direct positions and native escapes', async () => {
+  const { encodePackedGaussianChunk, decodePackedGaussianChunk } = await import('../src/gaussian-packed-chunk.mjs');
+  const { createGaussianChunkStream } = await import('../webgpu.mjs');
+  const count = 64, rows = new Float32Array(count * 16);
+  for (let i = 0; i < count; i++) {
+    rows.set([i / 1024, .125, -.25, .75, .02, 0, 0, 0x302000+i, .03, 0, .01, 16], i * 16);
+  }
+  rows[16] = .01234567; // Outside the exact grid.
+  rows[rows.length - 1] = -0; // A unique shape must retain even unused words.
+  const encoded = encodePackedGaussianChunk(rows);
+  assert(encoded.byteLength < rows.byteLength / 2);
+  assert.deepEqual([...new Set(Array.from({length:count},(_,i)=>encoded[48+i*16+15]))].sort((a,b)=>a-b), [0, 254, 255]);
+  assert.deepEqual(new Uint32Array(decodePackedGaussianChunk(encoded,count).buffer), new Uint32Array(rows.buffer));
+  const bad = encoded.slice();
+  bad[48 + 15] = 253;
+  assert.throws(() => decodePackedGaussianChunk(bad,count), /outside its section/);
+
+  const manifest = { schema:'ink.gaussian-chunks.v1',
+    world:{ bg:[0,0,0], radius:2, cam:{target:[0,0,0], dist:4, yaw:0, pitch:0} },
+    chunks:[{id:'test',layer:'scenery',bounds:{min:[-1,-1,-1],max:[1,1,1]},levels:[{
+      id:'coarse', file:'test.gpc', revision:1, splats:count, error:0, encoding:'gpu1', payloadBytes:encoded.byteLength
+    }]}] };
+  let native, compact;
+  const renderer = {
+    maxSplats:count,
+    uploadChunk(data) {
+      native = data;
+      return {order:0,count,bytes:data.byteLength+16,cpuMs:0,dispose(){}};
+    },
+    uploadPackedChunk(bytes) {
+      compact = bytes;
+      return {order:0,count,bytes:bytes.byteLength,cpuMs:0,dispose(){}};
+    },
+    renderChunks(_target, _world, handles) { return {total:handles.length}; }
+  };
+  const run = async optimized => {
+    const stream = createGaussianChunkStream(optimized ? renderer : {...renderer,uploadPackedChunk:undefined},
+      ink.load().KIT, manifest, {url:'https://example.invalid/manifest.json',maxSplats:count,
+        budgetBytes:optimized ? encoded.byteLength : rows.byteLength+16,fetch:()=>new Response(encoded)});
+    try {
+      const target = {width:100,height:100};
+      stream.render(target);
+      await stream.ready();
+      assert.equal(stream.render(target).total,1);
+    } finally { stream.dispose(); }
+  };
+  await run(true);
+  assert.deepEqual(compact,encoded);
+  assert.equal(native,undefined);
+  await run(false);
+  assert.deepEqual(native,rows);
+});
+
 test('Gaussian packing preserves full records and reports a conservative center error for each tier', async () => {
   const { packGaussianChunks, inspectGaussianChunkManifest } = await import('../webgpu.mjs');
   const world = { count: 5, data: new Float32Array(5 * 16), bg: [6, 15, 26], radius: 8,

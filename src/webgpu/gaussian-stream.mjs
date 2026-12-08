@@ -75,14 +75,15 @@ export function createGaussianChunkStream(renderer, toolkit, manifest, {
         const { id, file, revision, splats, error, maxDistance } = level;
         if (splats > maxSplats) continue;
         const encoding = level.encoding ?? 'raw', size = level.payloadBytes ?? splats * gaussianRecordBytes;
+        const packed = encoding === 'gpu1' && typeof renderer.uploadPackedChunk === 'function';
         const old = previousLevels?.[levels.length];
         if (old && old.id === id && old.file === file && old.sourceRevision === revision && old.splats === splats &&
             old.error === error && old.maxDistance === maxDistance && old.input.encoding === encoding && old.input.size === size) {
           levels.push(old);
         } else {
           levels.push({ id, file, sourceRevision: revision, splats, error, maxDistance,
-            revision: JSON.stringify([revision, file, size, profile]), bytes: gaussianChunkBytes(splats),
-            input: { url: new URL(file, base), order, slots: chunk.footprints ? slots : undefined, encoding, size } });
+            revision: JSON.stringify([revision, file, size, profile]), bytes: packed ? size : gaussianChunkBytes(splats),
+            input: { url: new URL(file, base), order, slots: chunk.footprints ? slots : undefined, encoding, size, packed } });
         }
       }
       currentDefinitions.set(chunk.id, { order, profile, mask, levels });
@@ -102,8 +103,10 @@ export function createGaussianChunkStream(renderer, toolkit, manifest, {
     cameraWorld = next.world;
   }
 
-  function upload(input, data, fetchedBytes, decodeTime) {
-    const handle = renderer.uploadChunk(data, { order: input.order, ...(input.slots && { footprints: true }) });
+  function upload(input, data, splats, fetchedBytes, decodeTime) {
+    const handle = input.packed
+      ? renderer.uploadPackedChunk(data, { count:splats, order:input.order })
+      : renderer.uploadChunk(data, { order: input.order, ...(input.slots && { footprints: true }) });
     uploads.bytes += handle.bytes;
     uploads.cpuMs += handle.cpuMs;
     uploads.chunks++;
@@ -162,7 +165,7 @@ export function createGaussianChunkStream(renderer, toolkit, manifest, {
         const payload = await readPayload(response, input.size, signal);
         signal.throwIfAborted();
         const decodeStart = performance.now();
-        data = decodeGaussianChunkPayload(payload, splats, input.encoding);
+        data = input.packed ? payload : decodeGaussianChunkPayload(payload, splats, input.encoding);
         decodeTime = performance.now() - decodeStart;
         fetchedBytes = payload.byteLength;
         if (input.slots) for (let i = 0; i < data.length; i += gaussianRecordFloats) {
@@ -173,7 +176,8 @@ export function createGaussianChunkStream(renderer, toolkit, manifest, {
         cache?.write('gaussianChunk', key, data);
       }
       signal.throwIfAborted();
-      return queueUpload(gaussianChunkBytes(splats), () => upload(input, data, fetchedBytes, decodeTime), signal);
+      return queueUpload(input.packed ? input.size : gaussianChunkBytes(splats),
+        () => upload(input, data, splats, fetchedBytes, decodeTime), signal);
     },
     sizeOf: handle => handle.bytes,
     splatsOf: handle => handle.count,

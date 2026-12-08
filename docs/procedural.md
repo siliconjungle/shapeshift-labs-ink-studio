@@ -2986,6 +2986,16 @@ Use the same bake revision for `scene.world`, its per-sample arrays and
 the row stream. Equal row counts alone cannot distinguish two different
 bakes. Use `node scripts/benchmark-splat-codec.js` to compare size and decode time.
 
+For streamed WebGPU scenery, `scripts/pack-gaussian-chunks.mjs --encoding gpu1`
+opts into a lossless GPU-resident layout on coarser levels that benefit from it.
+Those levels retain 16-byte records with shared shape, opacity and flag data.
+Positions use a chunk-local integer grid when it recreates their original
+float32 values. Other positions keep their original coordinates and unusual
+records keep their full data. The chunk streamer uploads the compact payload
+and the projection shader reads it directly. The residency and upload budgets
+charge the actual buffer size. Finest levels, custom footprint chunks and
+levels that do not shrink use lossless IRC1.
+
 ### Currents and surface motion
 
 `motion.streamline(field, start, options)` traces a finite XYZ vector

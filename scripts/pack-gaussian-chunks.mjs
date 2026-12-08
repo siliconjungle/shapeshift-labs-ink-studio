@@ -80,7 +80,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     const splatFit = fit ? JSON.parse(await readFile(fit, 'utf8')) : undefined;
     const [file, out, cell, voxels, size, up] = args;
     if (!file || !out || args.length > 6 || args.some(value => value.startsWith('--')))
-      throw new Error('Usage: node scripts/pack-gaussian-chunks.mjs scan.(ply|spz|gsz) output [cellSize] [voxels] [worldSize] [up] [--splat-fit fit.json] [--encoding raw|irc1] [--lossless]');
+      throw new Error('Usage: node scripts/pack-gaussian-chunks.mjs scan.(ply|spz|gsz) output [cellSize] [voxels] [worldSize] [up] [--splat-fit fit.json] [--encoding raw|irc1|gpu1] [--lossless]');
     const cloud = await ink.readGaussianSplat(file);
     const world = gaussianSplatWorld(cloud, { size: size === undefined ? undefined : Number(size), up,
       objectId:'gaussian-cloud',colorMode:splatFit ? 'rgb' : 'baked' });

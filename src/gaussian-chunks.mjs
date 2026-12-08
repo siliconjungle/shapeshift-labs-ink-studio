@@ -1,4 +1,5 @@
 import * as sharedCodec from './splat-codec.js';
+import { encodePackedGaussianChunk, decodePackedGaussianChunk } from './gaussian-packed-chunk.mjs';
 
 export const gaussianChunkSchema = 'ink.gaussian-chunks.v1';
 export const gaussianRecordFloats = 16;
@@ -9,7 +10,7 @@ const xyz = value => Array.isArray(value) && value.length === 3 && value.every(f
 const validId = value => typeof value === 'string' && /^[a-zA-Z0-9_-]{1,96}$/.test(value);
 const half = Math.sqrt(2 * Math.log(2));
 const codec = sharedCodec.default ?? globalThis[Symbol.for('ink-studio.splat-codec')];
-const filename = /^[a-zA-Z0-9_-]+\.(?:bin|irc)$/;
+const filename = /^[a-zA-Z0-9_-]+\.(?:bin|irc|gpc)$/;
 const losslessOptions = Object.freeze({ maxPositionError: 0, maxCovarianceError: 0 });
 const covarianceFields = [4, 5, 6, 8, 9, 10];
 const color = (value, channel) => value >>> (channel * 8) & 255;
@@ -25,6 +26,7 @@ export function gaussianChunkData(input, count) {
 }
 
 export function decodeGaussianChunkPayload(bytes, count, encoding) {
+  if (encoding === 'gpu1') return decodePackedGaussianChunk(bytes, count);
   return encoding === 'irc1'
     ? codec.decode(bytes, { expectedCount: count }).data
     : gaussianChunkData(bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength ? bytes.buffer :
@@ -37,6 +39,8 @@ function validPayload(level) {
   if (encoding === undefined && payloadBytes === undefined) return file.endsWith('.bin');
   if (!Number.isSafeInteger(payloadBytes)) return false;
   if (encoding === 'raw') return file.endsWith('.bin') && payloadBytes === splats * gaussianRecordBytes;
+  if (encoding === 'gpu1') return file.endsWith('.gpc') && payloadBytes % 4 === 0 &&
+    payloadBytes >= 48 + 16 * splats + 48 && payloadBytes < splats * gaussianRecordBytes;
   return encoding === 'irc1' && file.endsWith('.irc') &&
     payloadBytes > 8 && payloadBytes <= codec.maxEncodedBytes(splats);
 }
@@ -103,7 +107,7 @@ function coarsen(source, voxel, protect) {
 }
 
 export function buildGaussianCellLevels(raw, protect, {voxelSizes,encoding,lossless,name,footprints}) {
-  const compressed = encoding === 'irc1', extension = compressed ? '.irc' : '.bin';
+  const gpu = encoding === 'gpu1';
   const bounds = { min: [Infinity, Infinity, Infinity], max: [-Infinity, -Infinity, -Infinity] };
   const levels = [];
   let prior = 0;
@@ -111,8 +115,11 @@ export function buildGaussianCellLevels(raw, protect, {voxelSizes,encoding,lossl
     const level = voxelSizes[i] ? coarsen(raw, voxelSizes[i],protect) : { data: raw, error: 0 };
     const splats = level.data.length / gaussianRecordFloats;
     if (levels[0]?.splats === splats) continue;
-    const payload = compressed ? codec.encode(level.data, splats, lossless ? losslessOptions : undefined) : undefined;
-    const decoded = compressed && !lossless ? decodeGaussianChunkPayload(payload, splats, encoding) : level.data;
+    const packed = gpu && !footprints && voxelSizes[i] ? encodePackedGaussianChunk(level.data) : undefined;
+    const format = packed ? 'gpu1' : gpu ? 'irc1' : encoding;
+    const extension = packed ? '.gpc' : format === 'irc1' ? '.irc' : '.bin';
+    const payload = packed ?? (format === 'irc1' ? codec.encode(level.data, splats, lossless || gpu ? losslessOptions : undefined) : undefined);
+    const decoded = format === 'irc1' && !lossless && !gpu ? decodeGaussianChunkPayload(payload, splats, format) : level.data;
     let encodingError = 0;
     if (decoded !== level.data) for (let at = 0; at < decoded.length; at += gaussianRecordFloats) {
       encodingError = Math.max(encodingError, Math.hypot(decoded[at] - level.data[at],
@@ -121,7 +128,7 @@ export function buildGaussianCellLevels(raw, protect, {voxelSizes,encoding,lossl
     prior = Math.max(prior, level.error + encodingError);
     setBounds(bounds, decoded, footprints);
     levels.unshift({ id: 'lod-' + i, file: name + '-' + i + extension, revision: 1, splats,
-      error: prior, encoding, payloadBytes: payload?.byteLength ?? level.data.byteLength,
+      error: prior, encoding:format, payloadBytes: payload?.byteLength ?? level.data.byteLength,
       data: level.data, ...(payload && { payload }) });
   }
   return {bounds,levels};
@@ -139,8 +146,8 @@ export function packGaussianChunks(world, { cellSize = 2, voxelSizes = [.2, .1, 
       typeof layer !== 'function' && !validId(layer))
     throw new RangeError('Gaussian chunk packing needs a positive cell size, nested voxel sizes ending in zero, and a layer ID');
 
-  if (!['raw', 'irc1'].includes(encoding) || typeof lossless !== 'boolean' || lossless && encoding !== 'irc1')
-    throw new RangeError('Gaussian chunks accept raw or irc1 encoding, with lossless available for irc1');
+  if (!['raw', 'irc1', 'gpu1'].includes(encoding) || typeof lossless !== 'boolean' || lossless && encoding === 'raw')
+    throw new RangeError('Gaussian chunks accept raw, irc1 or gpu1 encoding');
 
   if (!Array.isArray(previousFootprints) || previousFootprints.length > 64)
     throw new TypeError('Invalid previous Gaussian footprint registry');
@@ -199,7 +206,7 @@ export function packGaussianChunks(world, { cellSize = 2, voxelSizes = [.2, .1, 
       yield { id: name, layer, cell, bounds, levels,...(shaped&&{footprints:true}),...(locked.length&&{locked}) };
     }
   }
-  return { schema: gaussianChunkSchema, world: { cam, radius, bg }, chunks, packing:{cellSize,voxelSizes:voxelSizes.slice(),encoding,lossless},...(footprints.length&&{footprints}) };
+  return { schema: gaussianChunkSchema, world: { cam, radius, bg }, chunks, packing:{cellSize,voxelSizes:voxelSizes.slice(),encoding,lossless:encoding==='gpu1'||lossless},...(footprints.length&&{footprints}) };
 }
 
 export function inspectGaussianChunkManifest(manifest) {
@@ -231,7 +238,7 @@ export function inspectGaussianChunkManifest(manifest) {
       if (!validId(level?.id) || levels.has(level.id) || files.has(level.file) ||
           !Number.isSafeInteger(level.revision) || level.revision < 1 ||
           !Number.isSafeInteger(level.splats) || level.splats < 1 || level.splats < count || level.splats > 4_000_000 ||
-          !validPayload(level) || !finite(level.error) || level.error < 0 || level.error > error)
+          !validPayload(level) || (chunk.footprints && level.encoding === 'gpu1') || !finite(level.error) || level.error < 0 || level.error > error)
         throw new TypeError('Invalid Gaussian chunk level, file, count, or projected error');
       levels.add(level.id);
       files.add(level.file);
