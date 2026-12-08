@@ -1,4 +1,7 @@
-const shader = /* wgsl */ `
+import * as sharedLookup from '../pixel-palette-lookup.js';
+
+const paletteLookup = sharedLookup.default ?? globalThis[Symbol.for('ink-studio.pixel-palette-lookup')];
+const shader = lookup => /* wgsl */ `
 struct Palette {
   settings: vec4f,
   colors: array<vec4f,64>,
@@ -9,9 +12,28 @@ struct Palette {
 @group(0) @binding(2) var native: texture_2d<f32>;
 @group(0) @binding(3) var<uniform> pal: Palette;
 @group(0) @binding(4) var nativeDepth: texture_2d<f32>;
+${lookup ? '@group(0) @binding(5) var shortlist: texture_2d<u32>;' : ''}
 const weights = vec3f(.30,.55,.15);
 const bayer = array<f32,16>(0,8,2,10,12,4,14,6,3,11,1,9,15,7,13,5);
 fn nearest(c: vec3f, solid: bool) -> u32 {
+${lookup ? `  if (all(c >= vec3f(0)) && all(c <= vec3f(1))) {
+    let cell = min(vec3i(c * 32.0), vec3i(31));
+    let ids = textureLoad(shortlist,
+      vec2i(cell.x + 32 * (cell.y & 7), cell.y / 8 + 4 * cell.z + select(0,128,solid)), 0);
+    if (ids.x != 255u) {
+      if (ids.y == 255u) { return ids.x; }
+      var best = ids.x;
+      var distance = 1e9;
+      for (var j = 0u; j < 4u; j++) {
+        let i = ids[j];
+        if (i == 255u) { break; }
+        let delta = c - pal.colors[i].xyz;
+        let d = dot(delta * delta,weights);
+        if (d < distance) { best = i; distance = d; }
+      }
+      return best;
+    }
+  }` : ''}
   let count = u32(pal.settings.x);
   var best = select(0u,1u,solid && count > 1u);
   var distance = 1e9;
@@ -87,18 +109,21 @@ fn pixelDepth(p: vec2i) -> f32 {
 export async function createGaussianContourResolve(device, { format = 'rgba8unorm' } = {}) {
   if (!device?.createRenderPipelineAsync || !globalThis.GPUTextureUsage)
     throw new TypeError('A WebGPU device is required');
-  const module = device.createShaderModule({ label: 'Gaussian contour palette resolve', code: shader });
-  const pipeline = await device.createRenderPipelineAsync({
-    label: 'Gaussian contour palette resolve',
-    layout: 'auto',
-    vertex: { module, entryPoint: 'vertex' },
-    fragment: { module, entryPoint: 'fragment', targets: [{ format }] }
-  });
+  function makePipeline(useLookup) {
+    const label = useLookup ? 'Gaussian contour palette shortlist resolve' : 'Gaussian contour palette resolve';
+    const module = device.createShaderModule({ label, code: shader(useLookup) });
+    return device.createRenderPipelineAsync({
+      label, layout: 'auto', vertex: { module, entryPoint: 'vertex' },
+      fragment: { module, entryPoint: 'fragment', targets: [{ format }] }
+    });
+  }
+  const [direct, accelerated] = await Promise.all([makePipeline(false), makePipeline(true)]);
   const maxColors = 64;
   const bytes = new Float32Array(4 + 8 * maxColors);
   const palette = device.createBuffer({ label: 'Contour palette', size: bytes.byteLength,
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-  let current, disposed = false;
+  const lastColors = new Uint32Array(maxColors);
+  let lastCount = 0, current, lookup, lookupView, disposed = false;
 
   return {
     resolve(output, { high, depth, native, nativeDepth }, { colors, grade, dither = .35, ao = 0, reach = 1 } = {}) {
@@ -119,17 +144,36 @@ export async function createGaussianContourResolve(device, { format = 'rgba8unor
         throw new TypeError('Supply a palette, optional RGB grading, and finite contour resolve settings');
 
       bytes.set([count, dither, ao, reach]);
+      const useLookup = count >= paletteLookup.minColors;
+      const pipeline = useLookup ? accelerated : direct;
+      let paletteChanged = count !== lastCount;
       for (let i = 0; i < count; i++) {
-        const hex = colors[i], base = i * 4 + 4, mapped = base + maxColors * 4;
+        const hex = colors[i] & 0xffffff, base = i * 4 + 4, mapped = base + maxColors * 4;
+        if (hex !== lastColors[i]) {
+          lastColors[i] = hex;
+          paletteChanged = true;
+        }
         bytes.set([(hex >>> 16 & 255) / 255, (hex >>> 8 & 255) / 255, (hex & 255) / 255], base);
         for (let rgb = 0; rgb < 3; rgb++) bytes[mapped + rgb] = grade ? grade[i * 3 + rgb] : bytes[base + rgb];
       }
+      if (useLookup && !lookup) {
+        lookup = device.createTexture({ label: 'Contour palette shortlist', size: [paletteLookup.width, paletteLookup.height],
+          format: 'rgba8uint', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+        lookupView = lookup.createView();
+      }
+      if (useLookup && paletteChanged) {
+        const table = paletteLookup.compile(lastColors, count);
+        device.queue.writeTexture({ texture: lookup }, table.texels, { bytesPerRow: table.width * 4 },
+          { width: table.width, height: table.height });
+      }
+      lastCount = count;
       const textures = [high, depth, native, nativeDepth];
-      if (!current || textures.some((texture, i) => texture !== current.textures[i])) {
+      if (!current || pipeline !== current.pipeline || textures.some((texture, i) => texture !== current.textures[i])) {
         const [highView, depthView, nativeView, nativeDepthView] = textures.map(texture => texture.createView({ mipLevelCount: 1 }));
-        const entries = [highView, depthView, nativeView, { buffer: palette }, nativeDepthView]
-          .map((resource, binding) => ({ resource, binding }));
-        current = { textures, bindings: device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries }) };
+        const resources = [highView, depthView, nativeView, { buffer: palette }, nativeDepthView];
+        if (useLookup) resources.push(lookupView);
+        const entries = resources.map((resource, binding) => ({ resource, binding }));
+        current = { pipeline, textures, bindings: device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries }) };
       }
       device.queue.writeBuffer(palette, 0, bytes);
       const encoder = device.createCommandEncoder({ label: 'Resolve Gaussian contours' });
@@ -147,6 +191,7 @@ export async function createGaussianContourResolve(device, { format = 'rgba8unor
       disposed = true;
       current = undefined;
       palette.destroy();
+      lookup?.destroy();
     }
   };
 }

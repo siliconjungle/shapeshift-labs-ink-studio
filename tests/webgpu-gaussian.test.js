@@ -150,6 +150,7 @@ test('WebGPU keeps a multi-tile Gaussian order deterministic after offscreen cul
   assert.equal(contours.textureUpdate.projectionReused, false);
   assert(contours.updatedNative[0] > 230 && contours.updatedNative[1] < 16, String(contours.updatedNative));
   assert.deepEqual(contours.resolved, [32, 64, 255, 255]);
+  assert.deepEqual(contours.lookup, [[32, 64, 255, 255], [255, 64, 32, 255], [80, 96, 112, 255]]);
   assert(contours.rejectsMismatchedTargets);
 });
 
@@ -359,6 +360,19 @@ fn adaptPoint(point: Point, order: u32) -> Point {
     colors: [0x0a141e, 0x00ff00], grade: [10 / 255, 20 / 255, 30 / 255, 32 / 255, 64 / 255, 1], dither: 0
   });
   contours.resolved = await centerPixel(resolved);
+  const palette = [0x0a141e, 0x00ff00, 0x00ff00, ...Array.from({ length: 13 }, (_, i) => 0x101010 * (i + 1))];
+  const grade = new Float32Array(palette.length * 3);
+  grade.set([32 / 255, 64 / 255, 1, 80 / 255, 96 / 255, 112 / 255], 3);
+  const inputs = { high, depth: highDepth, native, nativeDepth };
+  contours.lookup = [];
+  resolve.resolve(resolved, inputs, { colors: palette, grade, dither: 0 });
+  contours.lookup.push(await centerPixel(resolved));
+  grade.set([1, 64 / 255, 32 / 255], 3);
+  resolve.resolve(resolved, inputs, { colors: palette, grade, dither: 0 });
+  contours.lookup.push(await centerPixel(resolved));
+  palette[1] = 0xff0000;
+  resolve.resolve(resolved, inputs, { colors: palette, grade, dither: 0 });
+  contours.lookup.push(await centerPixel(resolved));
   resolve.dispose();
   try { dual.renderChunks(high, dense, [dualChunk], { ...dualFrame, nativeDepth: highDepth }); }
   catch (error) { contours.rejectsMismatchedTargets = error instanceof TypeError; }
