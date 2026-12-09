@@ -64,7 +64,7 @@ test('WebGPU keeps a multi-tile Gaussian order deterministic after offscreen cul
   assert.equal(response.error, undefined, JSON.stringify(response.error));
   assert.equal(response.result.exceptionDetails, undefined, JSON.stringify(response.result.exceptionDetails));
   const { first, empty, rasterOnly, edge, small, repeated, alternate, split, filtered, exact, projected, local, trimmed, resident,
-    contours, merge, radix, opacityBounds, packed, validation } = response.result.result.value;
+    contours, merge, radix, opacityBounds, packed, tiles, validation } = response.result.result.value;
   assert.equal(validation, null);
   assert.equal(first.profile.visible, 692);
   assert.equal(first.profile.sortCapacity, 1024);
@@ -93,6 +93,19 @@ test('WebGPU keeps a multi-tile Gaussian order deterministic after offscreen cul
   assert.equal(repeated.profile.visible, 692);
   assert.equal(repeated.profile.cloudUpload.bytes, 0);
   assert.deepEqual(repeated.pixel, first.pixel);
+  assert.equal(tiles.first.profile.tiledRaster, true);
+  assert.equal(tiles.first.profile.visible, first.profile.visible);
+  assert.equal(tiles.first.profile.projectionReused, true);
+  assert(tiles.first.pixel.every((channel, index) => Math.abs(channel - first.pixel[index]) <= 1));
+  assert.deepEqual(tiles.cached.pixel, tiles.first.pixel);
+  assert.equal(tiles.cached.profile.projectionReused, true);
+  assert.equal(tiles.empty.profile.visible, 0);
+  assert.deepEqual(tiles.empty.pixel, [32, 64, 128, 255]);
+  assert.equal(tiles.empty.profile.tiledRaster, true);
+  assert.equal(tiles.empty.profile.projectionReused, false);
+  assert.deepEqual(tiles.restored.pixel, tiles.first.pixel);
+  assert.equal(tiles.compensated.profile.tiledRaster, undefined);
+
   assert.equal(alternate.profile.visible, 692);
   assert.deepEqual(alternate.pixel, first.pixel);
   assert.deepEqual(split.pixel, first.pixel);
@@ -197,14 +210,14 @@ async function fixture({ createGaussianSplatRenderer, createGaussianContourResol
   const image = device.createTexture({ size: [size, size], format: renderer.format,
     usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
   const readback = device.createBuffer({ size: rowBytes * size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
-  async function capture(target, ortho = false, x = 32, chunks, patch) {
+  async function capture(target, ortho = false, x = 32, chunks, patch, y = 32) {
     const frame = { profile: true, ortho, dist: 4, target, background: [10, 20, 30], ...patch };
     const profile = await (chunks ? renderer.renderChunks(image, dense, chunks, frame) : renderer.render(image, frame));
     const encoder = device.createCommandEncoder();
     encoder.copyTextureToBuffer({ texture: image }, { buffer: readback, bytesPerRow: rowBytes }, [size, size]);
     device.queue.submit([encoder.finish()]);
     await readback.mapAsync(GPUMapMode.READ);
-    const pixel = Array.from(new Uint8Array(readback.getMappedRange(), 32 * rowBytes + x * 4, 4));
+    const pixel = Array.from(new Uint8Array(readback.getMappedRange(), y * rowBytes + x * 4, 4));
     readback.unmap();
     return { profile, pixel };
   }
@@ -216,6 +229,14 @@ async function fixture({ createGaussianSplatRenderer, createGaussianContourResol
   const small = await capture([6, 0, 0]);
   const alternate = await capture(cameraTarget, true);
   const repeated = await capture(cameraTarget);
+  const tileOptions = { gaussianRaster: 'tiles' };
+  const tiles = { first: await capture(cameraTarget, false, 32, null, tileOptions) };
+  tiles.cached = await capture(cameraTarget, false, 32, null, tileOptions);
+  tiles.empty = await capture(offscreen, false, 64, null, { ...tileOptions, background: [32, 64, 128] }, 64);
+  tiles.restored = await capture(cameraTarget, false, 32, null, tileOptions);
+  tiles.compensated = await capture(cameraTarget, false, 32, null,
+    { ...tileOptions, gaussianFilter: { footprint: 'compensated' } });
+
   const front = renderer.uploadChunk(dense.data.slice(0, 400 * 16), { order: 5 });
   const rear = renderer.uploadChunk(dense.data.slice(400 * 16), { order: 9 });
   const split = await capture(cameraTarget, false, 32, [rear, front]);
@@ -426,7 +447,7 @@ fn adaptPoint(point: Point, order: u32) -> Point {
   readback.destroy();
   image.destroy();
   return { first, empty, rasterOnly, edge, small, repeated, alternate, split, filtered, exact, projected, local, trimmed, resident,
-    contours, merge, radix, opacityBounds, packed, validation: error ? error.message : null };
+    contours, merge, radix, opacityBounds, packed, tiles, validation: error ? error.message : null };
 }
 
 async function checkMerge(device, code, mergeTile) {
