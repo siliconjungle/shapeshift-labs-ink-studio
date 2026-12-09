@@ -187,10 +187,11 @@ Call `dispose()` when the renderer is no longer needed.
 
 Pass `gaussianRaster: 'tiles'` in the frame or `world.look` for clouds with
 substantial overdraw. The renderer bins the projected splats into 16×16-pixel
-tiles and walks the existing depth order from front to back. Each pixel stops
-when its remaining transmittance is at most 1/1024. A tile stops when all its
-pixels finish. A stationary view can reuse the bins while changing the
-background or the output texture.
+tiles and walks the existing depth order from front to back. Two 8×16
+workgroups share each tile's bin. Each pixel stops when its remaining
+transmittance is at most 1/1024, and each half stops when all its pixels
+finish. A stationary view can reuse the bins while changing the background
+or the output texture.
 
 Tile compositing accumulates in float on the GPU before writing the output.
 Expect small color differences from blending directly into an 8-bit target.

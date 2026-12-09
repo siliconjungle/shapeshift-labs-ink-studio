@@ -101,6 +101,7 @@ test('WebGPU keeps a multi-tile Gaussian order deterministic after offscreen cul
   assert.equal(tiles.cached.profile.projectionReused, true);
   assert.equal(tiles.empty.profile.visible, 0);
   assert.deepEqual(tiles.empty.pixel, [32, 64, 128, 255]);
+  assert.deepEqual(tiles.emptyRightHalf.pixel, [32, 64, 128, 255]);
   assert.equal(tiles.empty.profile.tiledRaster, true);
   assert.equal(tiles.empty.profile.projectionReused, false);
   assert.deepEqual(tiles.restored.pixel, tiles.first.pixel);
@@ -232,7 +233,9 @@ async function fixture({ createGaussianSplatRenderer, createGaussianContourResol
   const tileOptions = { gaussianRaster: 'tiles' };
   const tiles = { first: await capture(cameraTarget, false, 32, null, tileOptions) };
   tiles.cached = await capture(cameraTarget, false, 32, null, tileOptions);
-  tiles.empty = await capture(offscreen, false, 64, null, { ...tileOptions, background: [32, 64, 128] }, 64);
+  const edgeTiles = { ...tileOptions, background: [32, 64, 128] };
+  tiles.empty = await capture(offscreen, false, 64, null, edgeTiles, 64);
+  tiles.emptyRightHalf = await capture(offscreen, false, 8, null, edgeTiles, 64);
   tiles.restored = await capture(cameraTarget, false, 32, null, tileOptions);
   tiles.compensated = await capture(cameraTarget, false, 32, null,
     { ...tileOptions, gaussianFilter: { footprint: 'compensated' } });
