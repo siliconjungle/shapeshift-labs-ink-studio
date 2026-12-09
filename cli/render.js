@@ -2536,12 +2536,16 @@ function renderFrame(world, o, preparedPalettes) {
     const geometryDetail = !curve && stableDetail?.geometry && !fieldParticle && !opticalActive && StableDetail.strokeEligible(kraw) &&
       !(paint && d[q + 14] === paint.marker) && !world.effectParticles?.some(({first,count}) => i>=first && i<first+count);
     const projectedA = a0 * u0 + a1 * u1 + a2 * u2, projectedC = b0 * w0 + b1 * w1 + b2 * w2;
-    let A = projectedA + filterVariance,
-      Bq = b0 * u0 + b1 * u1 + b2 * u2,
-      C = projectedC + filterVariance,
+    let Bq = b0 * u0 + b1 * u1 + b2 * u2;
+    const pixelArea = filteredGaussian?.pixelArea && GaussianFilter.areaSettings(projectedA,Bq,projectedC,artScale);
+    const gaussianVariance = filteredGaussian?.pixelArea && !pixelArea ?
+      GaussianFilter.boxVariance * artScale * artScale : filterVariance;
+    let A = projectedA + gaussianVariance,
+      C = projectedC + gaussianVariance,
       det = A * C - Bq * Bq;
     if (det <= 0) continue;
-    let opacityGain = filteredGaussian?.compensated ? GaussianFilter.opacity(projectedA,Bq,projectedC,filterVariance) : 1;
+    let opacityGain = filteredGaussian?.compensated || filteredGaussian?.pixelArea ?
+      GaussianFilter.opacity(projectedA,Bq,projectedC,gaussianVariance) : 1;
     const rayGaussian = filteredGaussian?.ray && !ortho ? GaussianFilter.perspective([cx,cy,-cz],
       GaussianFilter.cameraCovariance([c00,c01,c02,c11,c12,c22],V),focal,near,camera.clipFar,filterVariance) : null;
     if (silhouette && !shaped) {
@@ -2630,9 +2634,13 @@ function renderFrame(world, o, preparedPalettes) {
       ex = bounds ? Math.max(sx - W/2 - bounds[0], W/2 + bounds[1] - sx) : Math.max(sx, W - sx);
       ey = bounds ? Math.max(sy - H/2 - bounds[2], H/2 + bounds[3] - sy) : Math.max(sy, H - sy);
     }
+    if (pixelArea) {
+      ex = Math.min(2048,GaussianFilter.areaReach*Math.sqrt(A) + artScale*.5);
+      ey = Math.min(2048,GaussianFilter.areaReach*Math.sqrt(C) + artScale*.5);
+    }
     if (!curve && (sx + ex < 0 || sx - ex > W || sy + ey < 0 || sy - ey > H)) continue;
     const minimumAlpha = curve ? CurveSplat.minimum :
-      filteredGaussian?.compensated ? GaussianFilter.minimum : ContributionRules.minimum;
+      filteredGaussian?.compensated || filteredGaussian?.pixelArea ? GaussianFilter.minimum : ContributionRules.minimum;
     let coverage = 1,
       glint = 0,
       centerPalette = 0;
@@ -2765,6 +2773,7 @@ function renderFrame(world, o, preparedPalettes) {
         const planeDepth = curveHit ? curveHit.depth : planeHit ? planeHit.t * planeRay.axial : undefined;
         if(planeHit&&planeDepth<near)continue;
         const centerAlpha = curveHit ? curveHit.alpha : shaped ? Math.min(.99,shapeGain*(planeHit?planeMask(planeHit):SplatFootprints.sample(shaped,shapeMap,dx,dy))**shapeExponent) :
+          pixelArea ? Math.min(.99,gain*GaussianFilter.areaCoverage(dx/artScale,dy/artScale,pixelArea)) :
           filteredGaussian ? (pw >= -GaussianFilter.cutoff ? Math.min(.99,gain*Math.exp(pw)) : 0) :
             ContributionRules.alpha(pw, gain, hard, edgeStyle, continuousCoverage);
         let a = centerAlpha;

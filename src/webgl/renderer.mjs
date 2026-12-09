@@ -1181,7 +1181,7 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly }) {
       const resized = width !== finished.width || height !== finished.height;
       if (isNew || qualityKey !== lastQualityKey || resized || output !== lastOutput || detail !== lastDetail || !damping || waterScene !== lastWater ||
           (waterScene && frame.time !== lastWaterTime)) historyValid = false;
-      if (gaussianProfile?.compensated) {
+      if (gaussianProfile?.compensated || gaussianProfile?.pixelArea) {
         halfColor ??= Boolean(gl.getExtension('EXT_color_buffer_float') || gl.getExtension('EXT_color_buffer_half_float'));
         if (halfColor) {
           function filteredTarget(source) {
@@ -1607,7 +1607,7 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly }) {
           layers: ordering?.layers ?? 0, passes: ordering ? (ordering.layers + Number(ordering.overflow)) * (colored ? 2 : 1) : 0 };
       }
       const shader = pipeline.programFor({
-        sharedContours: frame.sharedContourProjection === true && colored && !ordering && !hasFine && !waterScene &&
+        sharedContours: frame.sharedContourProjection === true && colored && !gaussianProfile?.pixelArea && !ordering && !hasFine && !waterScene &&
           !env && !surfaces && !preview && !proxy && !depthProxy && !spriteRows?.length && !emitterFrame?.display &&
           detailGeometry[1] <= detailGeometry[0],
         pbr: !!pbr,
@@ -1649,7 +1649,7 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly }) {
         u_born: [frame.bornAt ?? 0, growth.rate ?? 1, growth.fade ?? 0.5, growth.loop ?? 0],
         u_detailTexture: detailTexture, u_detailGeometry: detailGeometry,
         ...(gaussianProfile && { u_gaussianFilter: [
-          gaussianProfile.variance, +gaussianProfile.compensated + 2*gaussianProfile.ray, +!!world.gaussianCloud, camera.clipFar
+          gaussianProfile.variance, gaussianProfile.pixelArea ? 4 : +gaussianProfile.compensated + 2*gaussianProfile.ray, +!!world.gaussianCloud, camera.clipFar
         ] }),
         u_preserveSceneY: !!world.gltfParts, u_crisp: +!raw, u_splatCoverage: splatCoverage, u_dilate: raw ? 0.3 : 0.15, u_near: camera.clipNear,
         u_paintMarker: paint?.marker ?? 0, u_afterimageStart: trailStart,

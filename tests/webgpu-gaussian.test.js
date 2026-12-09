@@ -63,7 +63,7 @@ test('WebGPU keeps a multi-tile Gaussian order deterministic after offscreen cul
   const response = JSON.parse(event.data);
   assert.equal(response.error, undefined, JSON.stringify(response.error));
   assert.equal(response.result.exceptionDetails, undefined, JSON.stringify(response.result.exceptionDetails));
-  const { first, empty, rasterOnly, edge, small, repeated, alternate, split, filtered, exact, projected, local, trimmed, resident,
+  const { first, empty, rasterOnly, edge, small, repeated, alternate, split, filtered, pixelArea, exact, projected, local, trimmed, resident,
     contours, merge, radix, opacityBounds, packed, tiles, validation } = response.result.result.value;
   assert.equal(validation, null);
   assert.equal(first.profile.visible, 692);
@@ -153,6 +153,8 @@ test('WebGPU keeps a multi-tile Gaussian order deterministic after offscreen cul
   assert.deepEqual(resident.retry.pixel, resident.edited.pixel);
   assert(filtered.pixel[0] > 12 && filtered.pixel[0] < 100, String(filtered.pixel));
   assert.equal(filtered.profile.gaussianFilter.footprint, 'compensated');
+  assert.equal(pixelArea.profile.gaussianFilter.footprint, 'pixel-area');
+  assert(pixelArea.pixel[0] > filtered.pixel[0], JSON.stringify({ pixelArea, filtered }));
   assert(exact.pixel[0] > projected.pixel[0] + 8, JSON.stringify({ exact, projected }));
   assert.equal(exact.profile.visible, 1);
   assert(local.sorted.pixel[0] > local.center.pixel[0]+15, JSON.stringify(local));
@@ -317,6 +319,7 @@ async function fixture({ createGaussianSplatRenderer, createGaussianContourResol
   subpixel.data.set([.0001,0,0,255,.0001,0,.0001],4);
   renderer.setWorld(subpixel);
   const filtered = await capture(cameraTarget,false,32,null,{gaussianFilter:{footprint:'compensated'}});
+  const pixelArea = await capture(cameraTarget,false,32,null,{gaussianFilter:{footprint:'pixel-area'}});
   subpixel.data.set([.8,.2,0,.55,.251,.021,-.387,255,.104,-.044,.699]);
   renderer.setWorld(subpixel);
   const projected = await capture(cameraTarget,false,13,null,{dist:3.25});
@@ -449,7 +452,7 @@ fn adaptPoint(point: Point, order: u32) -> Point {
   renderer.dispose();
   readback.destroy();
   image.destroy();
-  return { first, empty, rasterOnly, edge, small, repeated, alternate, split, filtered, exact, projected, local, trimmed, resident,
+  return { first, empty, rasterOnly, edge, small, repeated, alternate, split, filtered, pixelArea, exact, projected, local, trimmed, resident,
     contours, merge, radix, opacityBounds, packed, tiles, validation: error ? error.message : null };
 }
 

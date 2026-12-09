@@ -252,27 +252,37 @@ renderer.render(context.getCurrentTexture(), { gaussianFilter });
   divided by the new determinant. This preserves the integrated contribution
   of an isolated Gaussian before truncation and compositing. `variance`
   defaults to .3 and is measured in native art-pixel squared units.
+- **Pixel-area footprint.** Set `footprint: 'pixel-area'` to integrate the
+  affine Gaussian over the square art pixel. For thin splats the filter uses a
+  Gaussian CDF for one screen axis and weighted integration on the other, with
+  separate intervals where a diagonal crosses the pixel's edges. Splats whose
+  smaller projected standard deviation is at least half a pixel use a
+  mass-preserving blur with the square pixel's variance of `1/12`. The CDF
+  approximation comes from [Analytic-Splatting](https://arxiv.org/abs/2403.11056).
+  Use affine projection and leave `variance` at its pixel-area default of zero.
+  WebGPU uses the hardware splat rasterizer and center-depth ordering for this
+  option. The Colored Contours shader keeps its existing coverage rules.
 - **Ray projection.** For each pixel, sample the Gaussian at its strongest
   contribution along that camera ray between the near and far planes.
   The three-sigma envelope sets the screen bounds. This keeps oblique and
   close splats from inheriting the shape of a single center Jacobian. The
   existing center-depth draw order still applies. Orthographic shots use
   the affine projection.
-- Set either option independently. `footprint: 'legacy'` and
-  `projection: 'affine'` are the defaults. `variance: 0` evaluates an
-  unblurred footprint with an enabled option. The scene renderers
+- Set compensated filtering and ray projection independently. The defaults
+  are `footprint: 'legacy'` and `projection: 'affine'`. Set `variance: 0` with
+  compensated filtering or ray projection for an unblurred footprint. The scene renderers
   apply the profile to eligible Gaussian dabs. Authored footprint masks,
   analytic curves, and continuous opaque surface coverage keep their
   own rules.
 
-WebGPU accumulates compensated splat color in half precision before
-resolving to the output. WebGL uses half precision for its compensated
-color attachment when supported. Choose the target or art-grid size before
+WebGPU accumulates compensated and pixel-area splat color in half precision before
+resolving to the output. WebGL uses half precision for these filters when
+supported. Choose the target or art-grid size before
 rendering. For pixel-art delivery, enlarge the resolved grid by nearest
 neighbor.
 
 ```sh
-node cli/ink-studio.js render examples/gaussian-filter-distant.js --w 224 --h 128 --px 1 --raw --gaussian-footprint compensated --out distant.png
+node cli/ink-studio.js render examples/gaussian-filter-distant.js --w 224 --h 128 --px 1 --raw --gaussian-footprint pixel-area --out distant.png
 node cli/ink-studio.js render examples/gaussian-filter-close.js --w 224 --h 128 --px 1 --raw --gaussian-footprint compensated --gaussian-projection ray --out close.png
 ```
 
