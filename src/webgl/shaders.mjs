@@ -453,8 +453,19 @@ ${environment ? '  v_envAxial = -cam.z;' : ''}
   float variance = continuous ? ${variance} * u_materialGridScale * u_materialGridScale : u_dilate;
   ${gaussianFilter ? `
   if (filtered) {
-    variance = u_gaussianFilter.x*u_materialGridScale*u_materialGridScale;
-    if (mod(u_gaussianFilter.y,2.0)>0.5) v_gaussianGain=gaussianOpacity(vec3(c2[0][0],c2[0][1],c2[1][1]),variance);
+    float grid = u_materialGridScale;
+    variance = u_gaussianFilter.x*grid*grid;
+    if (u_gaussianFilter.y == 4.0) {
+      float xx = c2[0][0], xy = c2[0][1], yy = c2[1][1];
+      float det = xx*yy - xy*xy;
+      float major = (xx+yy)*.5 + length(vec2((xx-yy)*.5,xy));
+      if (det > 0.0 && det/major < .25*grid*grid) {
+        float outer = sqrt(max(xx,yy)), product = sqrt(det);
+        v_gaussianX = vec4((yy > xx ? -outer : outer)/grid,xy/(outer*grid),product/(outer*grid),6.283185307179586*product/(grid*grid));
+      } else variance = grid*grid/12.0;
+    }
+    if (mod(u_gaussianFilter.y,2.0)>0.5 || u_gaussianFilter.y==4.0)
+      v_gaussianGain=gaussianOpacity(vec3(c2[0][0],c2[0][1],c2[1][1]),variance);
   }` : ''}
   float A = c2[0][0] + variance, B = c2[0][1], C = c2[1][1] + variance;
   ${stableDetail ? `
@@ -520,7 +531,9 @@ ${environment ? '  v_envAxial = -cam.z;' : ''}
   }` : ''}
   vec2 ndc = clip.xy / clip.w;
   ${gaussianFilter ? `
-  if (filtered && u_gaussianFilter.y >= 2.0 && u_ortho < 0.5) {
+  if (filtered && u_gaussianFilter.y == 4.0 && v_gaussianX.w > 0.0)
+    ext=min(vec2(2048.0),5.0*sqrt(vec2(A,C))+.5*u_materialGridScale);
+  if (filtered && u_gaussianFilter.y >= 2.0 && u_gaussianFilter.y < 4.0 && u_ortho < 0.5) {
     vec3 center = vec3(cam.xy,-cam.z);
     mat3 cameraBasis = mat3(u_view);
     cameraBasis[0].z *= -1.0;
@@ -599,7 +612,7 @@ uniform bool u_geometryDepth;` : ''}
 in float v_gl; in float v_as; in float v_ast;
 ${ascii ? ascii.fsDecl : 'uniform float u_gly;\n'}uniform float u_crisp, u_hard;
 flat in vec4 v_fm; flat in vec4 v_ft; flat in float v_fk; flat in float v_lit; flat in float v_ix; uniform vec3 u_fpal[${scenePaletteSize}]; uniform vec3 u_fog;
-${materialStyles || pbr ? 'uniform float u_materialGridScale;' : ''}
+${materialStyles || pbr || gaussianFilter ? 'uniform float u_materialGridScale;' : ''}
 ${materialStyles ? `flat in vec4 v_pixelStyle; flat in float v_pixelFog;
 ${materialStyleThreshold}` : ''}
 uniform float u_idx, u_gaussianNormalCutoff;
@@ -657,12 +670,14 @@ uniform vec2 u_lookGrid, u_lookViewportScale;
 ${paletteRowGlsl}` : ''}
 ${masked ? maskUniforms + maskVaryings(textured).replaceAll('LOOK_IO','in') + maskFragment(textured) : ''}
 ${water ? waterGLSL(airPockets, layered, atlas) + (portal ? '' : 'flat in float v_waterAxial;') : ''}
+${gaussianFilter ? gaussianMath.glslArea : ''}
 void main(){
   ${surfaceOrder ? 'gl_FragDepth = gl_FragCoord.z;' : ''}
   ${spriteReconstruction ? 'if(!spriteGeometry(v_spriteLod,gl_FragCoord.xy*u_spriteLodGrid))discard;' : ''}
 ${ascii ? ascii.fsMain : ''}  float power = -0.5 * (v_conic.x * v_d.x * v_d.x + v_conic.z * v_d.y * v_d.y) - v_conic.y * v_d.x * v_d.y;
   ${gaussianFilter ? `
-  if (v_gaussianX.x>0.0) {
+  bool areaSample = u_gaussianFilter.y == 4.0 && v_gaussianX.w > 0.0;
+  if (v_gaussianX.x>0.0 && u_gaussianFilter.y<4.0) {
     vec3 ray=vec3((gl_FragCoord.xy-u_viewport*.5)/u_focal,1.0);
     vec3 v=vec3(dot(v_gaussianX.xyz,ray),dot(v_gaussianY.xyz,ray),dot(v_gaussianZ.xyz,ray));
     vec3 p=vec3(v_gaussianX.w,v_gaussianY.w,v_gaussianZ.w);
@@ -695,10 +710,14 @@ ${ascii ? ascii.fsMain : ''}  float power = -0.5 * (v_conic.x * v_d.x * v_d.x + 
     if(footprintPlane&&u_ortho<0.5)point*=footprintAxial/-v_footprintZ.x;
     float distance=footprintDistance(u_footprintAtlas,v_footprintStyle.x,u_footprintColumns,point);
     profile=footprintCoverage(distance,v_footprintStyle.y);
-  }else {if(power>0.0||power < -4.5)discard;profile=exp(power);}
+  } ${gaussianFilter ? 'else if (areaSample) profile=pixelCoverage(v_d/u_materialGridScale,v_gaussianX);' : ''}
+  else {if(power>0.0||power < -4.5)discard;profile=exp(power);}
   float g=v_color.a*profile;
-  ` : `if (power > 0.0 || power < -4.5) discard;
-  float g = v_color.a * exp(power);`}
+  ` : `float g;
+  ${gaussianFilter ? 'if (areaSample) g=v_color.a*pixelCoverage(v_d/u_materialGridScale,v_gaussianX); else' : ''} {
+    if (power > 0.0 || power < -4.5) discard;
+    g = v_color.a * exp(power);
+  }`}
   ${gaussianFilter ? 'if(v_gaussianGain>=0.0)g*=v_gaussianGain;' : ''}
   bool continuous = v_coverage == ${continuousMode};
   float surfaceAlpha = continuous ? smoothstep(${continuousLow}, ${continuousHigh.toFixed(2)}, g) : 0.0;
@@ -803,7 +822,7 @@ ${ascii ? ascii.fsMain : ''}  float power = -0.5 * (v_conic.x * v_d.x * v_d.x + 
   }` : ''}
   ${footprints ? 'if(shaped) a=min(.99,g);' : ''}
   ${stableDetail ? 'a *= v_detailGeometry;' : ''}
-  if (a < ${gaussianFilter ? '(v_gaussianGain>=0.0 && mod(u_gaussianFilter.y,2.0)>0.5 ? 0.0000152587890625 : 0.004)' : '0.004'}) discard;
+  if (a < ${gaussianFilter ? '(v_gaussianGain>=0.0 && (mod(u_gaussianFilter.y,2.0)>0.5 || u_gaussianFilter.y==4.0) ? 0.0000152587890625 : 0.004)' : '0.004'}) discard;
   ${coverageFilter ? `if(u_filterMatte){
     o=vec4(vec3(filterSoftness(int(v_ix))*a),a);od=vec4(0);oa=vec4(0);
     return;

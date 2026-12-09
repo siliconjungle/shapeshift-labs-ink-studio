@@ -75,17 +75,30 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
   }
   const sortModule = shader('Gaussian depth merge', sortingShader);
   const blend = { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' };
-  function drawPipeline(label, module, targetFormat, translucent, grid) {
+  function drawSettings(label, module, targetFormat, translucent, grid) {
     const contour = grid !== undefined;
     const constants = contour ? { nativeGrid: +grid } : undefined;
-    return device.createRenderPipelineAsync({
+    return {
       label, layout: 'auto',
       vertex: { module, entryPoint: 'vertex', constants },
       fragment: { module, entryPoint: 'fragment', constants, targets: [{ format: targetFormat,
         ...(translucent && { blend: { color: blend, alpha: blend } }) }, ...(contour ?
           [{ format: 'rgba8unorm', blend: { color: blend, alpha: blend } }] : [])] },
       primitive: { topology: translucent ? 'triangle-strip' : 'triangle-list' }
-    });
+    };
+  }
+  const drawPipeline = (...args) => device.createRenderPipelineAsync(drawSettings(...args));
+  let areaDraw;
+  function pixelAreaPipelines() {
+    if (!areaDraw) {
+      const module = shader('Gaussian pixel area raster', rasterShader(false, false, false, artCamera, true));
+      areaDraw = [
+        device.createRenderPipeline(drawSettings('Gaussian pixel area blend', module, format, true)),
+        format !== 'rgba16float' &&
+          device.createRenderPipeline(drawSettings('Gaussian filtered pixel area blend', module, 'rgba16float', true))
+      ];
+    }
+    return areaDraw;
   }
 
   const affineModule = shader('Gaussian ellipse raster', rasterShader(false, false, false, artCamera));
@@ -515,8 +528,10 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     const view = makeCamera(world, frame, contour ? nativeColor.width : width, contour ? nativeColor.height : height);
     const ray = setting?.ray === true && !view.ortho;
     const local = (frame.splatOrder ?? world.look?.splatOrder) === 'selective';
-    if (contour && (ray || local || setting?.compensated))
+    if (contour && (ray || local || setting?.compensated || setting?.pixelArea))
       throw new TypeError('Contours use affine projection with center-depth ordering and uncompensated coverage');
+    if (local && setting?.pixelArea)
+      throw new TypeError('Pixel-area filtering requires center-depth ordering');
     const workspace = workFor(input, ray, local, contour);
     const { draw } = workspace;
     const project = contour ? contourProject : local ? (ray ? localRayProjection : localProjection) : (ray ? rayProjection : projection);
@@ -536,7 +551,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     const [r,g,b] = frame.background ?? world.bg;
     const background = [r/255,g/255,b/255,1];
     const tiled = (frame.gaussianRaster ?? world.look?.gaussianRaster) === 'tiles';
-    const tiles = tiled && canTile && input > 0 && !ray && !local && !contour && !setting?.compensated &&
+    const tiles = tiled && canTile && input > 0 && !ray && !local && !contour && !setting?.compensated && !setting?.pixelArea &&
       atlas === emptyAtlas && background.every(channel => channel >= 0 && channel <= 1) &&
       (tileRaster ??= createGaussianTiles(device, resolve, group)).prepare(workspace, input, width, height);
     if (tiles) tileRaster.setBackground(tiles, background);
@@ -546,9 +561,9 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
       transparencySettings.prepare(frame.selectiveTransparency ?? world.look?.selectiveTransparency),
       frame.opaqueSurface,background,!!frame.profile) : null;
     uniform.set(view.view);
-    const variance = contour ? filter?.variance ?? pointAdapter?.variance ?? .15 : setting?.variance ?? -1;
+    const variance = contour ? filter?.variance ?? pointAdapter?.variance ?? .15 : setting?.pixelArea ? -1 : setting?.variance ?? -1;
     uniform.set([width / 2, height / 2, height / (2 * view.tangent), +view.ortho, view.clipNear, view.clipFar,
-      variance, +(setting?.compensated ?? false)], 16);
+      variance, setting?.pixelArea ? 2 : +(setting?.compensated ?? false)], 16);
     if (artCamera) {
       const [near, far] = view.depthRange;
       const art = frame.art ?? [0, near, Math.max(far - near, .00001), 0];
@@ -652,7 +667,9 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
       drawGrid(output, depth, 0);
       drawGrid(nativeColor.createView({ mipLevelCount: 1 }), nativeDepth, 1);
     } else {
-      const floating = setting?.compensated && resolve ? floatTarget(width,height) : null;
+      const area = setting?.pixelArea;
+      const modes = area ? pixelAreaPipelines() : workspace.drawModes;
+      const floating = (setting?.compensated || area) && resolve ? floatTarget(width,height) : null;
       const pass = encoder.beginRenderPass({
         label: 'Rasterize visible ellipses', ...timestamps(frame.profile, 4),
         colorAttachments: [{
@@ -660,12 +677,13 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
           loadOp: 'clear', storeOp: 'store'
         }]
       });
-      if (workspace.atlas!==atlas) {
+      if (workspace.atlas!==atlas || workspace.rasterModes!==modes) {
         workspace.atlas=atlas;
-        workspace.raster=group(workspace.drawModes[0],camera,workspace.ellipses,workspace.keys,atlas);
-        workspace.floating=workspace.drawModes[1]&&group(workspace.drawModes[1],camera,workspace.ellipses,workspace.keys,atlas);
+        workspace.rasterModes=modes;
+        workspace.raster=group(modes[0],camera,workspace.ellipses,workspace.keys,atlas);
+        workspace.floating=modes[1]&&group(modes[1],camera,workspace.ellipses,workspace.keys,atlas);
       }
-      pass.setPipeline(workspace.drawModes[floating ? 1 : 0]);
+      pass.setPipeline(modes[floating ? 1 : 0]);
       pass.setBindGroup(0, floating ? workspace.floating : workspace.raster);
       pass.drawIndirect(draw, 0);
       pass.end();

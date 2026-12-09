@@ -1,7 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const ink = require('..');
-const { prepare, opacity } = require('../src/gaussian-filter.js');
+const { prepare, opacity, areaSettings, areaCoverage } = require('../src/gaussian-filter.js');
 
 const w = 95, h = 71, fov = 38 * Math.PI / 180, focal = h / (2 * Math.tan(fov / 2));
 function world(center, covariance, dist) {
@@ -37,6 +37,36 @@ test('the native pixel-grid filter preserves the mass of subpixel Gaussians acro
   assert(Math.max(...samples)-Math.min(...samples) <= 5);
   const scaled = ink.render(scene,{w:w*2,h:h*2,px:2,raw:true,gaussianFilter:{footprint:'compensated'}});
   assert.deepEqual(scaled.rgb,draw(scene,{gaussianFilter:{footprint:'compensated'}}).rgb);
+});
+
+test('pixel-area integration preserves rotated thin edges across subpixel phases', () => {
+  assert.throws(() => prepare({ footprint:'pixel-area',projection:'ray' }), /affine/);
+  const major=1.7, minor=.084, angle=Math.PI/5, c=Math.cos(angle), s=Math.sin(angle);
+  const xx=(major*c)**2+(minor*s)**2, yy=(major*s)**2+(minor*c)**2, xy=(major*major-minor*minor)*s*c;
+  const settings=areaSettings(xx,xy,yy);
+  assert(settings);
+  let error=0, total=0;
+  for (const phase of [.06,.29,.49,.73]) for (let y=-5;y<=5;y++) for (let x=-5;x<=5;x++) {
+    const px=x+.5-phase, py=y+.5-phase*.83;
+    let reference=0;
+    for (let i=0;i<32;i++) for (let j=0;j<32;j++) {
+      const dx=px+(i+.5)/32-.5, dy=py+(j+.5)/32-.5;
+      reference+=Math.exp(-.5*(((c*dx+s*dy)/major)**2+((-s*dx+c*dy)/minor)**2));
+    }
+    reference/=1024;
+    total+=reference;
+    error+=Math.abs(reference-areaCoverage(px,py,settings));
+  }
+  assert(error/total < .02, String(error/total));
+
+  const center=world([0,0,0], [.000144,0,0,.000144,0,.000144], 11.5);
+  const frame={gaussianFilter:{footprint:'pixel-area'}};
+  const image=draw(center,frame);
+  const at=((h>>1)*w+(w>>1))*3;
+  assert(image.rgb[at]>5, String(image.rgb[at]));
+  assert(image.rgb[at+3]===0, String(image.rgb[at+3]));
+  const scaled=ink.render(center,{w:w*2,h:h*2,px:2,raw:true,...frame});
+  assert.deepEqual(scaled.rgb,image.rgb);
 });
 
 test('the close oblique footprint matches independent principal-axis ray evaluation on the art grid', () => {
@@ -83,9 +113,16 @@ test('WebGL renders the compensated ray footprint on its native grid', {
       surface.draw(w);
       const affine=surface.sample(pixel);
       surface.draw(w,{gaussianFilter:{footprint:'compensated',projection:'ray',variance:.3}});
-      return {affine,ray:surface.sample(pixel)};
+      const ray=surface.sample(pixel);
+      w.data.set([.19,0,0,.55,.000144,0,0,0xffffff,.000144,0,.000144]);
+      const dots=render(95,71,{raw:true,dither:0,reflection:false,dist:11.5});
+      try {
+        dots.draw(w,{gaussianFilter:{footprint:'pixel-area'}});
+        return {affine,ray, area:dots.sample({center:[49,35],next:[50,35]})};
+      } finally { dots.close(); }
     } finally { surface.close(); }
   });
   assert(result.ray.left[0]>result.affine.left[0]+6, JSON.stringify(result));
   assert(result.ray.center[0]>70, JSON.stringify(result));
+  assert(result.area.center[0]>5 && result.area.next[0]===0, JSON.stringify(result.area));
 });

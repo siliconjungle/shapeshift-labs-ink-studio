@@ -331,7 +331,7 @@ ink-studio <command> <diorama id | lab/file.js> [options]
   acts                        the ready clips, reactions, easings and cues, by name
   motion <id> [--from 0 --to 12]   numbers about how it moves: speed, jumps, what goes underground
   render <file.ply|.spz> --raw   render a Gaussian splat cloud without palette quantization
-     --gaussian-footprint legacy|compensated --gaussian-projection affine|ray --gaussian-variance 0.3
+     --gaussian-footprint legacy|compensated|pixel-area --gaussian-projection affine|ray --gaussian-variance 0.3
   mesh <file.obj|.gltf|.glb>  import and inspect as splats (--uv requires textured GLB stamps, --uv off uses geometry)
   mesh-topology inspect|triangulate <mesh.json> [--out file.json]   inspect authored connectivity or derive triangles
   mesh-topology sections inspect|compile <source.json> [--out file.json]   inspect retained sections or build editable mesh topology

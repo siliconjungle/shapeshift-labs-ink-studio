@@ -1,4 +1,5 @@
 import { captureTransparency } from './selective-transparency.mjs';
+import { pixelAreaShader } from './gaussian-pixel-area.mjs';
 
 export const sortTile = 256;
 const lanes = sortTile / 2;
@@ -134,8 +135,10 @@ var<workgroup> first: u32;
 fn project(point: Point, xyz: vec3f, depth: f32) -> Ellipse {
   var ellipse: Ellipse;
   if (!(depth >= camera.clip.x && depth <= camera.clip.y)) { return ellipse; }
-  let compensated = camera.clip.w > 0.0;
-  let minimum = select(${gaussianOpacityCutoff}, ${compensatedOpacityCutoff}, compensated);
+  let style = select(0u,u32(point.covariance1.w),chunk.identity.y != 0u);
+  let pixelArea = camera.clip.w == 2.0 && style == 0u;
+  let compensated = camera.clip.w == 1.0;
+  let minimum = select(${gaussianOpacityCutoff}, ${compensatedOpacityCutoff}, compensated || pixelArea);
   if (point.position.w < minimum) { return ellipse; }
   let viewport = camera.viewport.xy;
   let focal = camera.viewport.z;
@@ -147,7 +150,7 @@ fn project(point: Point, xyz: vec3f, depth: f32) -> Ellipse {
   let back = vec3f(camera.view[0].z, camera.view[1].z, camera.view[2].z);
   // Bound the perspective Jacobian at the screen edges while keeping the true center for culling.
   let rawSlope = xyz.xy / depth;
-  let slope = select(clamp(rawSlope, -1.3 * viewport / focal, 1.3 * viewport / focal), rawSlope, compensated ${ray ? '|| perspective' : ''});
+  let slope = select(clamp(rawSlope, -1.3 * viewport / focal, 1.3 * viewport / focal), rawSlope, (compensated || pixelArea) ${ray ? '|| perspective' : ''});
   let jx = pixelScale * (right + select(vec3f(0), back * slope.x, perspective));
   let jy = pixelScale * (up + select(vec3f(0), back * slope.y, perspective));
   let a = point.covariance0.xyz;
@@ -158,13 +161,12 @@ fn project(point: Point, xyz: vec3f, depth: f32) -> Ellipse {
   let rawXX = dot(jx, covX);
   let xy = dot(jy, covX);
   let rawYY = dot(jy, covY);
-  let variance = select(.3,camera.clip.z,camera.clip.z >= 0.0);
+  let variance = select(select(.3,camera.clip.z,camera.clip.z >= 0.0),0.0,pixelArea);
   let det = max(0.0,rawXX*rawYY - xy*xy);
   let change = variance * (max(0.0,rawXX+rawYY) + variance);
   var alpha = point.position.w;
   if (compensated && change > 0.0) { alpha *= sqrt(det/(det+change)); }
   if (!(alpha >= minimum)) { return ellipse; }
-  let style = select(0u,u32(point.covariance1.w),chunk.identity.y != 0u);
   ${contours ? 'let flags = select(u32(point.covariance1.w + 0.5),0u,chunk.identity.y != 0u);' : ''}
   ${shrinkOrdinary(ray, local, contours) ? 'var' : 'let'} rgb = u32(point.covariance0.w) | (style << 24u) ${contours ? '| (((flags >> 4u) & 1u) << 31u)' : ''};
   let reach = select(3.0,point.extra.x,style > 0u);
@@ -176,7 +178,7 @@ fn project(point: Point, xyz: vec3f, depth: f32) -> Ellipse {
   let xx = rawXX + variance;
   let yy = rawYY + variance;
   if (!(xx > 0.0 && yy > 0.0)) { return ellipse; }
-  let extent = reach * sqrt(vec2f(xx, yy));
+  let extent = select(reach * sqrt(vec2f(xx, yy)),5.0*sqrt(vec2f(xx, yy)) + .5,pixelArea);
   ${contours ? `
   let nativeViewport = viewport * .5;
   var nativeCenter = center * .5;
@@ -219,7 +221,7 @@ fn project(point: Point, xyz: vec3f, depth: f32) -> Ellipse {
   let depthModel = vec4f(select(slopeZ,vec2f(0),style > 0u),3.0*sqrt(max(0.0,dot(-back,axial))),depth);
   ` : ''}
   ${shrinkOrdinary(ray, local, contours) ? `
-  if (style == 0u && alpha < minimum * exp(4.5) && minor > 4.0 / 9.0) {
+  if (!pixelArea && style == 0u && alpha < minimum * exp(4.5) && minor > 4.0 / 9.0) {
     // Keep the original axes and encode the rounded-up fraction in the style
     // byte. A half-pixel guard leaves room for subpixel raster rounding.
     let cutoff = sqrt(max(0.0, log(alpha / minimum) / 4.5));
@@ -419,8 +421,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 }
 `;
 
-export const rasterShader = (ray = false, local = false, contours = false, art = contours) =>
-  camera(ray, local, contours, art) + (local ? captureTransparency : '') + /* wgsl */ `
+export const rasterShader = (ray = false, local = false, contours = false, art = contours, pixelArea = false) =>
+  camera(ray, local, contours, art) + (local ? captureTransparency : '') + (pixelArea ? pixelAreaShader : '') + /* wgsl */ `
 ${contours ? 'override nativeGrid: bool = false;' : ''}
 @group(0) @binding(1) var<storage, read> ellipses: array<Ellipse>;
 @group(0) @binding(2) var<storage, read> keys: array<vec4u>;
@@ -451,6 +453,7 @@ struct Vertex {
   ${local ? '@location(3) @interpolate(flat) rank: u32,' : ''}
   @location(4) @interpolate(flat) style: u32,
   ${contours ? '@location(5) @interpolate(flat) depth: f32,' : ''}
+  ${pixelArea ? '@location(6) @interpolate(flat) area: vec4f,' : ''}
 }
 
 @vertex
@@ -475,9 +478,39 @@ fn vertex(@builtin(vertex_index) id: u32, @builtin(instance_index) instance: u32
   let style = (ellipse.rgb >> 24u) ${contours ? '& 127u' : ''};
   let quad = uv;
   `}
-  let position = (center + quad.x * axisX + quad.y * axisY) / viewport;
   let color = unpack4x8unorm(ellipse.rgb);
   var sampleUV = quad;
+  ${pixelArea ? `
+  var offset = quad.x * axisX + quad.y * axisY;
+  var area = vec4f(0);
+  var alpha = ellipse.alpha;
+  if (style == 0u) {
+    let a = axisX / 3.0;
+    let b = axisY / 3.0;
+    let variance = vec2f(dot(a,a),dot(b,b));
+    let determinant = variance.x*variance.y;
+    if (variance.y >= .25) {
+      // A box has variance 1/12. The moment-matched blur is accurate for
+      // broad footprints and keeps their existing single-sample fragment.
+      let spread = variance + vec2f(1.0/12.0);
+      let growth = sqrt(spread/variance);
+      offset = quad.x*axisX*growth.x + quad.y*axisY*growth.y;
+      alpha *= sqrt(determinant/(spread.x*spread.y));
+    } else {
+      let screen = a*a + b*b;
+      let outer = sqrt(max(screen.x,screen.y));
+      let product = sqrt(determinant);
+      area = vec4f(select(outer,-outer,screen.y > screen.x),(a.x*a.y+b.x*b.y)/outer,
+        product/outer,6.283185307179586*product);
+      let u = a/sqrt(variance.x);
+      let v = b/sqrt(variance.y);
+      let reach = 5.0*sqrt(variance)+.5*vec2f(abs(u.x)+abs(u.y),abs(v.x)+abs(v.y));
+      offset = uv.x*reach.x*u + uv.y*reach.y*v;
+      sampleUV = offset;
+    }
+  }
+  ` : ''}
+  let position = (center + ${pixelArea ? 'offset' : 'quad.x * axisX + quad.y * axisY'}) / viewport;
   if (style != 0u) {
     let parameters = footprints.parameters[(style-1u)*2u];
     let reach = footprints.parameters[(style-1u)*2u+1u].y / 1.1774100225;
@@ -488,7 +521,7 @@ fn vertex(@builtin(vertex_index) id: u32, @builtin(instance_index) instance: u32
   let depth = clamp((bitcast<f32>(keys[instance].x) - camera.art.y) / camera.art.z, 0.0, 1.0);
   let contourDepth = select(depth,-1.0,(ellipse.rgb >> 31u) != 0u);
   ` : ''}
-  return Vertex(vec4f(position, 0.0, 1.0), sampleUV, vec4f(color.rgb, ellipse.alpha)${ray || local ? ",slot" : ""}${local ? ",instance" : ""},style${contours ? ',contourDepth' : ''});
+  return Vertex(vec4f(position, 0.0, 1.0), sampleUV, vec4f(color.rgb, ${pixelArea ? 'alpha' : 'ellipse.alpha'})${ray || local ? ",slot" : ""}${local ? ",instance" : ""},style${contours ? ',contourDepth' : ''}${pixelArea ? ',area' : ''});
 }
 
 ${contours ? 'struct Fragment { @location(0) color: vec4f, @location(1) depth: vec4f, }' : ''}
@@ -513,11 +546,15 @@ fn fragment(input: Vertex) -> ${contours ? 'Fragment' : '@location(0) vec4f'} {
     let delta = p-r*depth;
     power = -.5*dot(delta,delta);
   }` : ''}
-  let minimum = select(${gaussianOpacityCutoff}, ${compensatedOpacityCutoff}, camera.clip.w > 0.0);
-  var coverage = exp(power);
+  let minimum = select(${gaussianOpacityCutoff}, ${compensatedOpacityCutoff},
+    camera.clip.w == 1.0${pixelArea ? ' || input.style == 0u' : ''});
+  var coverage: f32;
   if (input.style != 0u) {
     coverage = footprintCoverage(input.style,input.uv);
-  } else if (power < -4.5) { discard; }
+  } ${pixelArea ? 'else if (input.area.w > 0.0) { coverage = pixelCoverage(input.uv,input.area); }' : ''} else {
+    if (power < -4.5) { discard; }
+    coverage = exp(power);
+  }
   var alpha = min(0.99,input.color.a*coverage);
   ${contours ? `
   if (input.color.a >= 1.0) {

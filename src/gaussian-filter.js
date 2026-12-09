@@ -9,12 +9,16 @@ const GaussianFilter = (() => {
     if (typeof value !== 'object' || Array.isArray(value) ||
         Object.keys(value).some(key => !['footprint', 'projection', 'variance'].includes(key)))
       throw new TypeError('Expected Gaussian footprint and projection settings');
-    const { footprint = 'legacy', projection = 'affine', variance = .3 } = value;
-    if (!['legacy', 'compensated'].includes(footprint) || !['affine', 'ray'].includes(projection) ||
+    const { footprint = 'legacy', projection = 'affine' } = value;
+    const pixelArea = footprint === 'pixel-area';
+    const { variance = pixelArea ? 0 : .3 } = value;
+    if (!['legacy', 'compensated', 'pixel-area'].includes(footprint) || !['affine', 'ray'].includes(projection) ||
         !Number.isFinite(variance) || variance < 0 || variance > 4)
-      throw new RangeError('Gaussian filter needs legacy or compensated footprint, affine or ray projection, and variance in [0,4]');
+      throw new RangeError('Gaussian filter needs a legacy, compensated or pixel-area footprint, affine or ray projection, and variance in [0,4]');
     const compensated = footprint === 'compensated', ray = projection === 'ray';
-    return compensated || ray ? { footprint, projection, variance, compensated, ray } : null;
+    if (pixelArea && (ray || variance !== 0)) throw new RangeError('Pixel-area filtering integrates the affine footprint without Gaussian blur');
+    return pixelArea ? { footprint, projection, variance, compensated, ray, pixelArea } :
+      compensated || ray ? { footprint, projection, variance, compensated, ray } : null;
   }
 
   function opacity(xx, xy, yy, variance) {
@@ -22,6 +26,49 @@ const GaussianFilter = (() => {
     const base = Math.max(0, xx*yy - xy*xy);
     const change = variance * (Math.max(0, xx + yy) + variance);
     return change > 0 ? Math.sqrt(base / (base + change)) : 1;
+  }
+
+  const areaReach = 5;
+  const boxVariance = 1 / 12;
+  const integrateMinor = .25;
+  const clampArea = x => Math.max(-areaReach, Math.min(areaReach, x));
+  const density = x => Math.exp(-.5*x*x);
+  // Analytic-Splatting's CDF approximation. Subtract the negative-side
+  // tails for positive endpoints to retain precision in the wings.
+  const cdf = x => 1/(1+Math.exp(-x*(1.6+.07*x*x)));
+  function interval(lo, hi) {
+    return lo > 0 ? cdf(-lo)-cdf(-hi) : cdf(hi)-cdf(lo);
+  }
+
+  function areaSettings(xx, xy, yy, grid = 1) {
+    const det = xx*yy-xy*xy;
+    const major = (xx+yy)*.5 + Math.hypot((xx-yy)*.5, xy);
+    if (!(det > 0 && major > 0) || det/major >= integrateMinor*grid*grid) return null;
+    const swap = yy > xx, outer = Math.sqrt(Math.max(xx,yy)), product = Math.sqrt(det);
+    return [outer/grid, xy/(outer*grid), product/(outer*grid), 2*Math.PI*product/(grid*grid), swap];
+  }
+
+  // Integrate the conditional y interval by CDF on each x slice. Split
+  // where its sloping mean crosses a horizontal edge, so long diagonal
+  // splats keep their pixel coverage as their perpendicular width tends to zero.
+  function areaCoverage(dx, dy, settings) {
+    const [outer, slope, residual, energy, swap] = settings;
+    if (swap) [dx,dy] = [dy,dx];
+    const lo=clampArea((dx-.5)/outer), hi=clampArea((dx+.5)/outer);
+    if (hi <= lo) return 0;
+    const lower=dy-.5, upper=dy+.5;
+    if (Math.abs(slope) < 1e-6) return energy*interval(lo,hi)*interval(lower/residual,upper/residual);
+    const first=Math.min(lower/slope,upper/slope), last=Math.max(lower/slope,upper/slope);
+    const a=Math.max(lo,Math.min(hi,first)), b=Math.max(lo,Math.min(hi,last));
+    const section = (begin, end) => {
+      if (end <= begin) return 0;
+      const mid=(begin+end)*.5, off=(end-begin)*.3872983346207417;
+      const x=mid-off, z=mid+off;
+      const w0=5*density(x), w1=8*density(mid), w2=5*density(z);
+      const at = u => interval((lower-slope*u)/residual,(upper-slope*u)/residual);
+      return interval(begin,end)*(w0*at(x)+w1*at(mid)+w2*at(z))/(w0+w1+w2);
+    };
+    return Math.min(1,energy*(section(lo,a)+section(a,b)+section(b,hi)));
   }
 
   function cameraCovariance(cov, view) {
@@ -100,7 +147,41 @@ mat3 gaussianFactor(inout mat3 cov) {
 }
 `;
 
-  return Object.freeze({ prepare, opacity, cameraCovariance, perspective, minimum, cutoff, glsl });
+  const glslArea = `
+float pixelCDF(float x) {
+  return 1.0/(1.0+exp(-x*(1.6+.07*x*x)));
+}
+float pixelInterval(float lo, float hi) {
+  return lo>0.0 ? pixelCDF(-lo)-pixelCDF(-hi) : pixelCDF(hi)-pixelCDF(lo);
+}
+float pixelSlice(float x, vec2 bounds, float slope, float sigma) {
+  vec2 y=(bounds-slope*x)/sigma;
+  return pixelInterval(y.x,y.y);
+}
+float pixelSection(float lo, float hi, vec2 bounds, float slope, float sigma) {
+  if (hi<=lo) return 0.0;
+  float mid=(lo+hi)*.5, off=(hi-lo)*.3872983346207417;
+  vec3 x=vec3(mid-off,mid,mid+off);
+  vec3 w=vec3(5,8,5)*exp(-.5*x*x);
+  vec3 y=vec3(pixelSlice(x.x,bounds,slope,sigma),
+    pixelSlice(x.y,bounds,slope,sigma),pixelSlice(x.z,bounds,slope,sigma));
+  return pixelInterval(lo,hi)*dot(w,y)/(w.x+w.y+w.z);
+}
+float pixelCoverage(vec2 offset, vec4 shape) {
+  vec2 d=shape.x<0.0 ? offset.yx : offset;
+  vec2 x=clamp((d.x+vec2(-.5,.5))/abs(shape.x),-5.0,5.0);
+  if (x.y<=x.x) return 0.0;
+  vec2 y=d.y+vec2(-.5,.5);
+  float slope=shape.y, sigma=shape.z;
+  if (abs(slope)<1e-6) return shape.w*pixelInterval(x.x,x.y)*pixelInterval(y.x/sigma,y.y/sigma);
+  vec2 reach=y/slope;
+  float a=clamp(min(reach.x,reach.y),x.x,x.y), b=clamp(max(reach.x,reach.y),x.x,x.y);
+  return min(1.0,shape.w*(pixelSection(x.x,a,y,slope,sigma)+
+    pixelSection(a,b,y,slope,sigma)+pixelSection(b,x.y,y,slope,sigma)));
+}
+`;
+
+  return Object.freeze({ prepare, opacity, cameraCovariance, perspective, minimum, cutoff, areaReach, boxVariance, integrateMinor, areaSettings, areaCoverage, glsl, glslArea });
 })();
 if (typeof module !== 'undefined') module.exports = GaussianFilter;
 else globalThis[Symbol.for('ink-studio.gaussian-filter')] = GaussianFilter;
