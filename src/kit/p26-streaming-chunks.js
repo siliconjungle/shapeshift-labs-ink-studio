@@ -69,14 +69,14 @@
   };
 
   chunks.createScheduler = function createScheduler({
-    budgetBytes, concurrency = 2, describe, load, release, sizeOf, startsPerFrame
+    budgetBytes, concurrency = 2, describe, load, release, sizeOf, startsPerFrame, canStart
   } = {}) {
     if (!integer(budgetBytes) || budgetBytes < 1 || !integer(concurrency) || concurrency < 1)
       throw new RangeError('Chunk scheduling needs a positive byte budget and concurrency');
     if (startsPerFrame !== undefined && (!integer(startsPerFrame) || startsPerFrame < 1))
       throw new RangeError('Chunk starts per frame must be a positive integer');
     if (typeof describe !== 'function' || typeof load !== 'function' ||
-        release !== undefined && typeof release !== 'function' || sizeOf !== undefined && typeof sizeOf !== 'function')
+        [release, sizeOf, canStart].some(fn => fn !== undefined && typeof fn !== 'function'))
       throw new TypeError('Chunk scheduling needs describe and load callbacks');
 
     const interests = new Map(), residents = new Map(), loading = new Map(), failures = new Map(), waiters = new Set();
@@ -225,6 +225,7 @@
       if (!disposed) for (const [key, descriptor] of admitted) {
         if (loading.size >= concurrency || starts === 0) break;
         if (residents.has(key) || loading.has(key) || failures.has(key)) continue;
+        if (canStart && !canStart(key)) continue;
         // A superseded job keeps its reservation until it settles.
         if (descriptor.bytes > budgetBytes - bytes - reservedBytes) break;
         const controller = new AbortController(), job = { controller, descriptor };

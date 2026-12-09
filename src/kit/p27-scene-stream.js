@@ -7,7 +7,7 @@
 
   chunks.createSceneStream = function createSceneStream({
     budgetBytes, maxSplats, startsPerFrame = 2, concurrency = 2, maxPortals = 1, maxCandidates = 4096,
-    query, load, release, sizeOf, splatsOf, projectedError, layers = {}, guardPixels = 0
+    query, load, release, sizeOf, splatsOf, projectedError, layers = {}, guardPixels = 0, coarseFirst = false
   } = {}) {
     if (!integer(budgetBytes) || budgetBytes < 1 || !integer(maxSplats) || maxSplats < 1 ||
         !integer(maxPortals) || maxPortals < 0 || maxPortals > 16 || !integer(maxCandidates) || maxCandidates < 1 || !integer(guardPixels) || guardPixels < 0 || guardPixels > 4096)
@@ -15,6 +15,7 @@
     if (typeof query !== 'function' || typeof load !== 'function' ||
         [sizeOf, splatsOf, release].some(fn => fn !== undefined && typeof fn !== 'function'))
       throw new TypeError('Scene streaming needs chunk query and load callbacks');
+    if (typeof coarseFirst !== 'boolean') throw new TypeError('coarseFirst must be a boolean');
     const { targetPx = 2, hysteresis = .2 } = projectedError ?? {};
     if (projectedError != null && (typeof projectedError !== 'object' || Array.isArray(projectedError) ||
         !Number.isFinite(targetPx) || targetPx <= 0 || !Number.isFinite(hysteresis) || hysteresis < 0 || hysteresis >= 1))
@@ -33,6 +34,10 @@
     const scheduler = chunks.createScheduler({
       budgetBytes, concurrency, startsPerFrame,
       describe: key => descriptions.get(key),
+      canStart: coarseFirst ? key => {
+        const preview = descriptions.get(key)?.after;
+        return !preview || resident(preview) || scheduler.status(preview.key).state === 'failed';
+      } : undefined,
       load: ({ input }, context) => load(input, context),
       release: release && ((value, descriptor) => release(value, descriptor.input)),
       sizeOf(value, { input }) {
@@ -215,18 +220,36 @@
       // extra residency fits. It replaces the planned draw while loading.
       let fallbackBytes = 0;
       const requests = new Map();
-      for (const entry of admitted.values()) requests.set(entry.level.key, entry.level);
+      const refinements = [];
+      if (!coarseFirst) {
+        for (const { level } of admitted.values()) requests.set(level.key, level);
+      }
       for (const entry of admitted.values()) {
         const { candidate, level } = entry;
-        if (resident(level)) continue;
-        for (const lower of candidate.levels.slice(0, candidate.levels.indexOf(level)).reverse()) {
-          if (!resident(lower) || bytes + fallbackBytes + lower.bytes > budgetBytes) continue;
-          entry.fallback = lower;
-          requests.set(lower.key, lower);
-          fallbackBytes += lower.bytes;
-          break;
+        let after;
+        if (!resident(level)) {
+          const index = candidate.levels.indexOf(level);
+          const remaining = budgetBytes - bytes - fallbackBytes;
+          const lower = candidate.levels.slice(0, index).reverse().find(row => row.bytes <= remaining && resident(row));
+          const first = candidate.levels[0];
+          if (lower) entry.fallback = lower;
+          else if (coarseFirst && index > 0 && first.bytes <= remaining &&
+              !candidate.levels.some(resident) && !loading(level)) {
+            entry.fallback = after = first;
+          }
+          if (entry.fallback) {
+            requests.set(entry.fallback.key, entry.fallback);
+            fallbackBytes += entry.fallback.bytes;
+          }
+        }
+        if (coarseFirst) {
+          const request = after ? { ...level, after } : level;
+          if (entry.fallback) refinements.push(request);
+          else requests.set(level.key, request);
         }
       }
+      // Use open load slots to cover more of the view before refining it.
+      for (const level of refinements) requests.set(level.key, level);
       let guardedBytes = 0, retained = 0;
       for (const level of guarded.values()) {
         if (bytes + fallbackBytes + guardedBytes + level.bytes > budgetBytes) continue;
@@ -239,6 +262,10 @@
     function resident(level) {
       const entry = scheduler.get(level.key);
       return entry?.descriptor.revision === level.revision && entry.descriptor.bytes === level.bytes ? entry : null;
+    }
+    function loading(level) {
+      const { state, descriptor } = scheduler.status(level.key);
+      return state === 'loading' && descriptor.revision === level.revision && descriptor.bytes === level.bytes;
     }
 
     function advance({ place, camera, portals = [], selected = [], portalLimit = maxPortals } = {}) {
