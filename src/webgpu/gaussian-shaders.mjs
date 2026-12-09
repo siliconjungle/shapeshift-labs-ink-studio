@@ -104,7 +104,7 @@ fn loadPoint(index: u32) -> Point {
 }
 `;
 
-export const projectionShader = (ray = false, local = false, contours = false, adapter, art = contours, packed = false) =>
+export const projectionShader = (ray = false, local = false, contours = false, adapter, art = contours, packed = false, radix = false) =>
   camera(ray, local, contours, art) + (ray ? perspective(local) : '') + /* wgsl */ `
 struct Point {
   position: vec4f,
@@ -120,6 +120,7 @@ ${packed ? packedPointReader : `struct Chunk {
 @group(0) @binding(1) var<storage, read> chunk: Chunk;
 @group(0) @binding(2) var<storage, read_write> ellipses: array<Ellipse>;
 @group(0) @binding(3) var<storage, read_write> keys: array<vec4u>;
+${radix ? '@group(1) @binding(0) var<uniform> sourceOffset: vec4u;' : ''}
 @group(0) @binding(4) var<storage, read_write> draw: array<atomic<u32>, 4>;
 var<workgroup> visible: atomic<u32>;
 var<workgroup> first: u32;
@@ -239,21 +240,35 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
   if (ellipse.alpha > 0.0) {
     let slot = first + offset;
     ellipses[slot] = ellipse;
-    keys[slot] = vec4u(bitcast<u32>(depth), chunk.identity.x, id.x, slot);
-  }
+    keys[${radix ? 'sourceOffset.x + id.x' : 'slot'}] = vec4u(bitcast<u32>(depth), chunk.identity.x, id.x, slot);
+  }${radix ? ' else if (id.x < chunk.identity.z) { keys[sourceOffset.x + id.x] = vec4u(0u); }' : ''}
 }
 `;
 
-export const dispatchShader = /* wgsl */ `
+export const dispatchShader = (radix) => /* wgsl */ `
 @group(0) @binding(0) var<storage, read_write> draw: array<atomic<u32>, 4>;
 @group(0) @binding(1) var<storage, read_write> dispatch: array<u32>;
+${radix ? `
+struct Dispatch { x: u32, y: u32, z: u32 }
+@group(0) @binding(2) var<storage, read_write> radixDispatch: array<Dispatch, 4>;
+@group(0) @binding(3) var<uniform> radixStage: vec4u;
+` : ''}
 
 @compute @workgroup_size(1)
 fn main() {
   let count = atomicLoad(&draw[1]);
   atomicStore(&draw[0], 4u);
+  ${radix ? `
+  let useRadix = count >= ${radix.minimum}u;
+  let sourceBlocks = (radixStage.y + ${radix.rows - 1}u) / ${radix.rows}u;
+  let visibleBlocks = (count + ${radix.rows - 1}u) / ${radix.rows}u;
+  radixDispatch[0] = Dispatch(select(0u, sourceBlocks, count > 0u && !useRadix), 1u, 1u);
+  radixDispatch[1] = Dispatch(select(0u, sourceBlocks, useRadix), 1u, 1u);
+  radixDispatch[2] = Dispatch(select(0u, visibleBlocks, useRadix), 1u, 1u);
+  radixDispatch[3] = Dispatch(select(0u, ${radix.bins}u, useRadix), 1u, 1u);
+  ` : ''}
   var tiles = 0u;
-  if (count > 0u) {
+  if (count > 0u${radix ? ' && !useRadix' : ''}) {
     let required = (count + ${sortTile - 1}u) / ${sortTile}u;
     tiles = 1u << (32u - countLeadingZeros(required - 1u));
   }
