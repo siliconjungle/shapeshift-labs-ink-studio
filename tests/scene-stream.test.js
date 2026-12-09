@@ -105,6 +105,51 @@ test('resident coarse chunks bridge detail loads and revisions supersede pending
   }
 });
 
+test('cold chunks publish their coarse tier before detail without spending a fine load slot', async () => {
+  const jobs = [];
+  const stream = createSceneStream({ budgetBytes: 360, maxSplats: 240, concurrency: 2, coarseFirst: true,
+    query: () => [chunk('left', -1, 2), chunk('right', 1, 2)],
+    load(row, { signal }) {
+      return new Promise((resolve, reject) => jobs.push({ row, signal, resolve, reject }));
+    } });
+  const input = { place: 'garden', camera };
+  const requests = () => jobs.map(({row}) => row.chunk + '/' + row.level);
+  try {
+    stream.advance(input);
+    const settled = stream.ready();
+    await tick();
+    assert.deepEqual(requests(), ['left/base', 'right/base']);
+    stream.advance(input);
+    jobs[0].resolve({ count: 60 });
+    jobs[1].reject(new Error('Preview unavailable'));
+    await tick();
+    assert.deepEqual(requests(), ['left/base', 'right/base', 'left/detail', 'right/detail']);
+    assert.deepEqual(drawn(stream), [['main', ['left/base']]]);
+    assert.equal(stream.snapshot().budget.fallback, 1);
+    assert.equal(stream.failures().length, 0);
+    assert(stream.stats().bytes + stream.stats().reservedBytes <= 360);
+    for (const job of jobs.slice(2)) job.resolve({ count: 120 });
+    await settled;
+    assert.deepEqual(drawn(stream), [['main', ['left/detail', 'right/detail']]]);
+    stream.advance(input);
+    await tick();
+    assert.equal(stream.stats().bytes, 240);
+  } finally { stream.dispose(); }
+});
+
+test('coarse-first streams skip previews when the selected tier needs their residency', async () => {
+  const loads = [];
+  const stream = createSceneStream({ budgetBytes: 120, maxSplats: 120, coarseFirst: true,
+    query: () => [chunk('subject', 0, 2)],
+    load(row) { loads.push(row.level); return { count: row.splats }; } });
+  try {
+    stream.advance({ place: 'garden', camera });
+    await stream.ready();
+    assert.deepEqual(loads, ['detail']);
+    assert.deepEqual(drawn(stream), [['main', ['subject/detail']]]);
+  } finally { stream.dispose(); }
+});
+
 test('two views of one place share residency and each draw charges the frame budget', async () => {
   let loaded = 0;
   const row = chunk('visible-in-both', 0, -2);

@@ -31,7 +31,8 @@ async function readPayload(response, size, signal) {
 
 export function createGaussianChunkStream(renderer, toolkit, manifest, {
   url, fetch: fetchFile = globalThis.fetch, budgetBytes, maxSplats, layers,
-  projectedError = {}, guardPixels = 12, startsPerFrame, concurrency, uploadBytesPerFrame, decodedCacheBytes = 0
+  projectedError = {}, guardPixels = 12, startsPerFrame, concurrency, uploadBytesPerFrame, decodedCacheBytes = 0,
+  coarseFirst = false
 } = {}) {
   const kit = toolkit?.KIT ?? toolkit;
   const createSceneStream = kit?.procedural?.chunks?.createSceneStream ?? toolkit?.procedural?.chunks?.createSceneStream;
@@ -152,7 +153,7 @@ export function createGaussianChunkStream(renderer, toolkit, manifest, {
   }
 
   const planner = createSceneStream({
-    budgetBytes, maxSplats, projectedError, layers, guardPixels, startsPerFrame, concurrency, maxPortals: 0,
+    budgetBytes, maxSplats, projectedError, layers, guardPixels, startsPerFrame, concurrency, coarseFirst, maxPortals: 0,
     maxCandidates: 65536,
     query: (_view, planes, guard) => interest.query(planes, guard),
     async load({ input, splats, revision }, { signal }) {

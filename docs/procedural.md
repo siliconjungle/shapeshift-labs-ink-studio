@@ -3314,6 +3314,10 @@ or asynchronous loaders, including worker adapters. The default concurrency
 is two. Cancelled jobs keep their reservations until they settle. A
 superseded result is released instead of being published.
 
+Use the optional synchronous `canStart(key)` callback to defer an
+admitted load. The scheduler rechecks deferred keys as other loads
+settle and when the host calls `advance()`.
+
 Once loaded, a chunk costs its full reservation or the byte count returned by
 optional `sizeOf(value, descriptor)`. A measured chunk that exceeds its
 reservation fails admission. This budget covers scheduler-owned chunks
@@ -3353,6 +3357,11 @@ For WebGL, call `renderer.renderStream(stream, cameraWorld, { place, portals, se
 `stream.snapshot()` exposes available entries and planned and drawable splat reservations per frame. A chunk shared by two views uses one byte reservation and counts toward the splat budget in both passes. `load(descriptor, { signal })` can complete asynchronously. Use `sizeOf` and `splatsOf` to measure custom payloads, and `release` to free resources on eviction. The scheduler holds cancelled jobs' reservations until they settle. A resident coarse level can stay visible while a more detailed version loads if both fit. `stream.ready()` waits for planned levels as frames continue to grant load starts. Inspect scheduler memory through `stats()` and call `dispose()` when done.
 
 The byte budget covers resident payloads and in-flight reservations. The frame budgets bound submitted packed splats and load starts, with two starts per frame by default. Assembled world copies, GPU textures, and renderer passes have their own costs. Use a worker-backed loader when individual builds need to run outside the rendering thread.
+
+Set `coarseFirst: true` to request a cold chunk's base before starting
+its selected refinement when both reservations fit. A base load can
+fail and still let the refinement start. The base replaces the
+pending refinement in draw lists once available.
 
 #### Projected-error LOD and layer limits
 

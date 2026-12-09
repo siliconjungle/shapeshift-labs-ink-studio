@@ -373,6 +373,13 @@ report lists reusable projection and sort workspace separately as
 the profiled GPU visible count is at or below that ceiling. The optional
 footprint atlas is reported separately as `stream.footprintBytes`.
 
+Use `coarseFirst: true` to load and draw a cold chunk's coarsest tier
+while the tier selected by projected error is fetched. Both tiers reserve
+space within `budgetBytes`. If only the selected tier fits, the stream
+requests it directly. The stream refines when the selected tier is
+resident, and `ready()` waits for those selected tiers. The extra preview
+requests can increase the time to full detail.
+
 Set `uploadBytesPerFrame` to spread uploads from completed loads across
 renders. One oversized chunk can upload alone so it always makes progress.
 Keep rendering while waiting for `ready()` with this option enabled.
