@@ -221,6 +221,7 @@
       BM.push([1, 0, 0, 0, 1, 0, 0, 0, 1]);
       BT.push([0, 0, 0]);
     }
+    let skinning = null, skinFirst = 0, skinEnd = 0, skinDeferred = false;
     const st = {
       wet: 0,
       jbuf: 0,
@@ -878,6 +879,48 @@
       st.turnAge += dt;
     }
 
+    function writeCovariance(o, r, M, eye, shr) {
+      const A = r.A;
+      let c00 = 0,
+        c01 = 0,
+        c02 = 0,
+        c11 = 0,
+        c12 = 0,
+        c22 = 0;
+      for (let c = 0; c < 9; c += 3) {
+        let ax = M[0] * A[c] + M[1] * A[c + 1] + M[2] * A[c + 2],
+          ay = M[3] * A[c] + M[4] * A[c + 1] + M[5] * A[c + 2],
+          az = M[6] * A[c] + M[7] * A[c + 1] + M[8] * A[c + 2];
+        if (r.eye) ay *= eye;
+        c00 += ax * ax;
+        c01 += ax * ay;
+        c02 += ax * az;
+        c11 += ay * ay;
+        c12 += ay * az;
+        c22 += az * az;
+      }
+      D[o + 4] = c00 * shr;
+      D[o + 5] = c01 * shr;
+      D[o + 6] = c02 * shr;
+      D[o + 8] = c11 * shr;
+      D[o + 9] = c12 * shr;
+      D[o + 10] = c22 * shr;
+    }
+    function materializeCovariance() {
+      if (!skinDeferred) return;
+      const { eye, size } = skinning;
+      for (let i = skinFirst; i < skinEnd; i++) {
+        const r = rig[i], w = r.w, Ma = BM[r.a], Mb = BM[r.b], o = (start + i) * 16;
+        if (D[o + 1] < -30) continue;
+        const M = w > 0 ? Ma.map((value, axis) => value * (1 - w) + Mb[axis] * w) : Ma;
+        writeCovariance(o, r, M, eye, size * size);
+      }
+      skinDeferred = false;
+    }
+    function releaseSkinning() {
+      materializeCovariance();
+      skinFirst = skinEnd = 0;
+    }
     function animate(dt, time) {
       st.goo *= Math.exp(-dt * 5);
       st.born += dt;
@@ -1346,6 +1389,16 @@
       }
       // write the splats: place, shape, tone (astride something, your own legs are down its far sides and are not drawn)
       const astride = (st.lift || 0) > 0.2;
+      if (skinning) {
+        skinning.ready = !gone && st.goo <= 0.01 && st.dead < 0 && st.born >= 0.7;
+        skinning.eye = eye;
+        skinning.size = st.size || 1;
+        skinning.origin[0] = st.x;
+        skinning.origin[1] = st.y;
+        skinning.origin[2] = st.z;
+      }
+      const gpuShape = skinning?.ready && skinFirst < skinEnd;
+      skinDeferred = gpuShape;
       for (let i = 0; i < NR; i++) {
         const r = rig[i],
           o = (start + i) * 16,
@@ -1406,25 +1459,6 @@
             continue;
           }
         }
-        const A = r.A;
-        let c00 = 0,
-          c01 = 0,
-          c02 = 0,
-          c11 = 0,
-          c12 = 0,
-          c22 = 0;
-        for (let c = 0; c < 9; c += 3) {
-          let ax = M[0] * A[c] + M[1] * A[c + 1] + M[2] * A[c + 2],
-            ay = M[3] * A[c] + M[4] * A[c + 1] + M[5] * A[c + 2],
-            az = M[6] * A[c] + M[7] * A[c + 1] + M[8] * A[c + 2];
-          if (r.eye) ay *= eye;
-          c00 += ax * ax;
-          c01 += ax * ay;
-          c02 += ax * az;
-          c11 += ay * ay;
-          c12 += ay * az;
-          c22 += az * az;
-        }
         shr *= shr;
         if (st.size && st.size !== 1) {
           const SZ = st.size;
@@ -1436,12 +1470,8 @@
         D[o] = x;
         D[o + 1] = y;
         D[o + 2] = z;
-        D[o + 4] = c00 * shr;
-        D[o + 5] = c01 * shr;
-        D[o + 6] = c02 * shr;
-        D[o + 8] = c11 * shr;
-        D[o + 9] = c12 * shr;
-        D[o + 10] = c22 * shr;
+        if (!gpuShape || i < skinFirst || i >= skinEnd)
+          writeCovariance(o, r, M, eye, shr);
         if (r.ramp.length > 1) {
           const n = r.n,
             nx = M[0] * n[0] + M[1] * n[1] + M[2] * n[2],
@@ -1732,7 +1762,21 @@
       aw: AW,
       as: AS,
       sty: STY,
+      // Opt in to GPU covariance for a range of body splats. The borrowed rig and world-space palette
+      // remain live between updates. CPU consumers of covariance must materialize it before reading.
+      skinning(first = 0, end = NR) {
+        if (!Number.isInteger(first) || !Number.isInteger(end) || first < 0 || first > end || end > NR)
+          throw new RangeError('Invalid character skinning range');
+        materializeCovariance();
+        skinFirst = first;
+        skinEnd = end;
+        return skinning ??= { rig, matrices: BM, translations: BT, ready: false,
+          eye: 1, size: 1, origin: [0, 0, 0], materializeCovariance, release: releaseSkinning };
+      },
+      materializeCovariance,
       bind(world, at) {
+        materializeCovariance();
+        if (skinning) skinning.ready = false;
         D = world.data;
         start = at;
         PK = P.map(c => (c[0] | 0) + (c[1] | 0) * 256 + (c[2] | 0) * 65536);
