@@ -1,6 +1,7 @@
 import { gaussianFilter } from '../webgl/gaussian-filter.mjs';
 import { createSelectiveDraw, transparencySettings } from './selective-transparency.mjs';
 import { makeCamera } from '../webgl/view.mjs';
+import { createRadixSorter, radixInputMinimum, radixVisibleMinimum } from './gaussian-radix.mjs';
 import { inspectPackedGaussianChunk } from '../gaussian-packed-chunk.mjs';
 import { sortTile, mergeTile, projectionShader, dispatchShader, sortingShader, mergeDepthShader,
   rasterShader, resolveShader } from './gaussian-shaders.mjs';
@@ -98,16 +99,17 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     drawPipeline('Gaussian supersampled contours', contourModule, format, true, false),
     drawPipeline('Gaussian native contours', contourModule, format, true, true)
   ]);
-  const projectPipeline = (label, ray, local, contour) =>
-    compute(label, shader(label, projectionShader(ray, local, contour, pointAdapter, artCamera)));
-  const packedProjects = new Map();
+  const projectPipeline = (label, ray, local, contour, radix = false) =>
+    compute(label, shader(label, projectionShader(ray, local, contour, pointAdapter, artCamera, false, radix)));
+  const packedProjects = new Map(), radixProjects = new Map();
+  const maxRadixChunks = Math.floor(limits.maxBufferSize / alignment);
   const [projection, rayProjection, localProjection, localRayProjection, prepare, seed, crossTile, finishTile,
-    affineDraw, exactDraw, resolve, selectiveDraw, contourProject, contourDraw, mergeDepth] = await Promise.all([
+    affineDraw, exactDraw, resolve, selectiveDraw, contourProject, contourDraw, mergeDepth, radix, radixProjection] = await Promise.all([
     projectPipeline('Gaussian project and compact', false, false, false),
     projectPipeline('Gaussian ray bounds and compact', true, false, false),
     projectPipeline('Selective affine projection', false, true, false),
     projectPipeline('Selective ray projection', true, true, false),
-    compute('Gaussian indirect counts', shader('Gaussian dispatch', dispatchShader)),
+    compute('Gaussian indirect counts', shader('Gaussian dispatch', dispatchShader())),
     compute('Gaussian sort tile', sortModule, 'seed', sorterPipelineLayout),
     compute('Gaussian compare across tiles', sortModule, 'crossTile', sorterPipelineLayout),
     compute('Gaussian finish tile', sortModule, 'finishTile', sorterPipelineLayout),
@@ -116,8 +118,11 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     createSelectiveDraw(device, format, rasterShader(false, true, false, artCamera), rasterShader(true, true, false, artCamera)),
     contours && projectPipeline('Gaussian high and native projection', false, false, true),
     contourPipelines,
-    !pointAdapter && compute('Gaussian stable depth merge', shader('Gaussian merge retained order', mergeDepthShader))
+    !pointAdapter && compute('Gaussian stable depth merge', shader('Gaussian merge retained order', mergeDepthShader)),
+    createRadixSorter(device),
+    projectPipeline('Gaussian project radix keys', false, false, false, true)
   ]);
+  radixProjects.set(projection, [radixProjection]);
   const sorter = { seed, crossTile, finishTile };
   const buffer = (label, size, usage, mappedAtCreation = false) =>
     device.createBuffer({ label, size, usage, mappedAtCreation });
@@ -286,7 +291,26 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     });
     settings.unmap();
     return { capacity, draw, dispatch, stages, keys, prepare: group(prepare, draw, dispatch),
-      sort: group(seed, keys, draw, { buffer: settings, size: 16 }), bindings: new WeakMap() };
+      sort: group(seed, keys, draw, { buffer: settings, size: 16 }), bindings: new WeakMap(),
+      useRadix(count, handles) {
+        if (count < radixInputMinimum || handles.length > maxRadixChunks) return null;
+        if (this.radix?.capacity >= count) return this.radix;
+        // Radix only reads live source rows, so its scratch need not grow to
+        // the padded power of two required by the tiled network.
+        const needed = Math.max(count, (this.radix?.capacity ?? 0) * 1.25);
+        const room = Math.min(capacity, Math.ceil(needed / radixInputMinimum) * radixInputMinimum);
+        const pool = storage();
+        try {
+          const next = radix.buffers(room, keys, draw, dispatch, pool);
+          this.destroyRadix();
+          return this.radix = next;
+        } catch (error) {
+          pool.destroy();
+          throw error;
+        }
+      },
+      destroyRadix() { this.radix?.dispose(); }
+    };
   }
 
   function workFor(count, ray, local, contour) {
@@ -302,8 +326,8 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
       const ellipses = pool.allocate('Gaussian visible ellipses', ellipseRows * stride, usage.STORAGE);
       const drawModes = contour ? contourDraw : ray ? exactDraw : affineDraw;
       const buffers = sortBuffers(capacity, pool.allocate);
-      const next = { ...buffers, stride, ellipseRows, rowsPerAlignment, bytes: pool.bytes, ray, local, contour, ellipses, drawModes,
-        destroy() { this.split?.destroy(); pool.destroy(); } };
+      const next = { ...buffers, stride, ellipseRows, rowsPerAlignment, get bytes() { return pool.bytes + (this.radix?.bytes ?? 0); }, ray, local, contour, ellipses, drawModes,
+        destroy() { this.split?.destroy(); this.destroyRadix(); pool.destroy(); } };
       work?.destroy();
       work = next;
       return next;
@@ -332,7 +356,9 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
       settings.unmap();
       const merge = group(mergeDepth, scenery.keys, moving.keys, scenery.draw, moving.draw,
         workspace.keys, workspace.draw, settings);
-      const next = { start, scenery, moving, merge, bytes: pool.bytes, destroy: pool.destroy, retained: null };
+      const next = { start, scenery, moving, merge,
+        get bytes() { return pool.bytes + (scenery.radix?.bytes ?? 0) + (moving.radix?.bytes ?? 0); },
+        destroy() { scenery.destroyRadix(); moving.destroyRadix(); pool.destroy(); }, retained: null };
       previous?.destroy();
       workspace.split = next;
       return next;
@@ -361,46 +387,59 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     } : {};
   }
 
-  function encodeProjection(encoder, workspace, handles, project, packedProject, timing) {
+  function encodeProjection(encoder, workspace, handles, count, selectPipeline, timing) {
+    const radix = workspace.useRadix(count, handles);
+    radix?.prepare(handles);
     encoder.clearBuffer(workspace.draw);
     const visibility = encoder.beginComputePass({ label: 'Project and cull', ...timing });
     function dispatch(handle, chunk, pipeline) {
-      let binding = workspace.bindings.get(handle);
+      const bindings = radix?.bindings ?? workspace.bindings;
+      let binding = bindings.get(handle);
       if (!binding) {
-        binding = group(pipeline, camera, chunk.points, workspace.ellipses, workspace.keys, workspace.draw,
+        binding = group(pipeline, camera, chunk.points, workspace.ellipses, radix?.seed ?? workspace.keys, workspace.draw,
           ...(adapterUniforms ? [adapterUniforms] : []), ...adapterBindings);
-        workspace.bindings.set(handle, binding);
+        bindings.set(handle, binding);
       }
       visibility.setBindGroup(0, binding);
+      if (radix) visibility.setBindGroup(1, radix.placement(pipeline, handle));
       visibility.dispatchWorkgroups(Math.ceil(handle.count / (sortTile / 2)));
     }
-    // Depth ties use the chunk and source IDs, so dispatch order is free to
-    // group storage layouts and avoid alternating pipelines.
+    // Depth ties use source identities. Radix writes each chunk into a
+    // disjoint source-ordered range, so packed and unpacked dispatches can
+    // still be grouped by pipeline.
+    const project = selectPipeline(false, Boolean(radix));
     visibility.setPipeline(project);
     for (const handle of handles) {
       const chunk = chunks.get(handle);
       if (handle.count && !chunk.packed) dispatch(handle, chunk, project);
     }
-    if (packedProject) {
+    if (handles.some(handle => handle.count && chunks.get(handle).packed)) {
+      const packedProject = selectPipeline(true, Boolean(radix));
       visibility.setPipeline(packedProject);
       for (const handle of handles) {
         const chunk = chunks.get(handle);
         if (handle.count && chunk.packed) dispatch(handle, chunk, packedProject);
       }
     }
-    visibility.setPipeline(prepare);
-    visibility.setBindGroup(0, workspace.prepare);
-    visibility.dispatchWorkgroups(1);
+    if (radix) radix.encodeDispatch(visibility);
+    else {
+      visibility.setPipeline(prepare);
+      visibility.setBindGroup(0, workspace.prepare);
+      visibility.dispatchWorkgroups(1);
+    }
     visibility.end();
+    return radix;
   }
 
-  function encodeSort(encoder, workspace, timing) {
+  function encodeSort(encoder, workspace, radix, timing) {
     const sort = encoder.beginComputePass({ label: 'Sort visible depths', ...timing });
-    workspace.stages.forEach(({ entry, width }, index) => {
+    if (radix) radix.encode(sort);
+    for (const [index, { entry, width }] of workspace.stages.entries()) {
+      if (radix && width > radixVisibleMinimum) break;
       sort.setPipeline(sorter[entry]);
       sort.setBindGroup(0, workspace.sort, [index * alignment]);
       sort.dispatchWorkgroupsIndirect(workspace.dispatch, Math.log2(width / sortTile) * dispatchBytes);
-    });
+    }
     sort.end();
   }
 
@@ -439,7 +478,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     if (!Array.isArray(handles)) throw new TypeError('Expected an array of resident Gaussian chunks');
     const atlas = frame.footprintAtlas===undefined ? emptyAtlas : atlases.get(frame.footprintAtlas);
     if (!atlas) throw new TypeError('Draw needs a resident footprint atlas from this renderer');
-    let input = 0, movingCount = 0, hasPacked = false;
+    let input = 0, movingCount = 0;
     const orders = new Set();
     for (const handle of handles) {
       const chunk = chunks.get(handle);
@@ -449,7 +488,6 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
         throw new TypeError('Drawing custom footprints needs their atlas');
       orders.add(handle.order);
       input += handle.count;
-      hasPacked ||= chunk.packed === true;
       if (chunk.transient) movingCount += handle.count;
     }
     if (input > maxSplats) throw new RangeError('Draw exceeds this WebGPU Gaussian renderer’s splat limit');
@@ -476,12 +514,18 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     const workspace = workFor(input, ray, local, contour);
     const { draw } = workspace;
     const project = contour ? contourProject : local ? (ray ? localRayProjection : localProjection) : (ray ? rayProjection : projection);
-    let packedProject = hasPacked && packedProjects.get(project);
-    if (hasPacked && !packedProject) {
-      const label = 'Project packed Gaussian scenery';
-      const module = shader(label, projectionShader(ray, local, contour, pointAdapter, artCamera, true));
-      packedProject = device.createComputePipeline({ label, layout:'auto', compute:{ module, entryPoint:'main' } });
-      packedProjects.set(project,packedProject);
+    function selectPipeline(packed, radix) {
+      if (!packed && !radix) return project;
+      const cache = radix ? radixProjects : packedProjects;
+      let variants = cache.get(project);
+      if (!variants) { variants = []; cache.set(project, variants); }
+      const index = Number(packed);
+      if (!variants[index]) {
+        const label = radix ? 'Project Gaussian radix keys' : 'Project packed Gaussian scenery';
+        const module = shader(label, projectionShader(ray, local, contour, pointAdapter, artCamera, packed, radix));
+        variants[index] = device.createComputePipeline({ label, layout: 'auto', compute: { module, entryPoint: 'main' } });
+      }
+      return variants[index];
     }
     const [r,g,b] = frame.background ?? world.bg;
     const background = [r/255,g/255,b/255,1];
@@ -527,13 +571,16 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
         const scenery = [], moving = [];
         for (const handle of handles) (chunks.get(handle).transient ? moving : scenery).push(handle);
         staticOrderReused = sameHandles(split.retained, scenery);
+        let sceneryRadix;
         if (!staticOrderReused) {
           split.retained = null;
-          encodeProjection(computeEncoder, split.scenery, scenery, project, packedProject, timestamps(frame.profile, 0, null));
+          sceneryRadix = encodeProjection(computeEncoder, split.scenery, scenery, sceneryCount, selectPipeline,
+            timestamps(frame.profile, 0, null));
         }
-        encodeProjection(computeEncoder, split.moving, moving, project, packedProject, timestamps(frame.profile, staticOrderReused ? 0 : null, 1));
-        if (!staticOrderReused) encodeSort(computeEncoder, split.scenery, timestamps(frame.profile, 2, null));
-        encodeSort(computeEncoder, split.moving, staticOrderReused ? timestamps(frame.profile, 2, null) : {});
+        const movingRadix = encodeProjection(computeEncoder, split.moving, moving, movingCount, selectPipeline,
+          timestamps(frame.profile, staticOrderReused ? 0 : null, 1));
+        if (!staticOrderReused) encodeSort(computeEncoder, split.scenery, sceneryRadix, timestamps(frame.profile, 2, null));
+        encodeSort(computeEncoder, split.moving, movingRadix, staticOrderReused ? timestamps(frame.profile, 2, null) : {});
         const merge = computeEncoder.beginComputePass({ label: 'Merge Gaussian depth runs', ...timestamps(frame.profile, null, 3) });
         merge.setPipeline(mergeDepth);
         merge.setBindGroup(0, split.merge);
@@ -542,8 +589,8 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
         retained = scenery;
       } else {
         if (workspace.split) workspace.split.retained = null;
-        encodeProjection(computeEncoder, workspace, handles, project, packedProject, timestamps(frame.profile, 0));
-        encodeSort(computeEncoder, workspace, timestamps(frame.profile, 2));
+        const radix = encodeProjection(computeEncoder, workspace, handles, input, selectPipeline, timestamps(frame.profile, 0));
+        encodeSort(computeEncoder, workspace, radix, timestamps(frame.profile, 2));
       }
       if (!pointAdapter) {
         // Caller-owned draw textures can fail validation after projection has been encoded.

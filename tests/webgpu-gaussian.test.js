@@ -23,8 +23,9 @@ test('WebGPU keeps a multi-tile Gaussian order deterministic after offscreen cul
   import { mergeDepthShader, mergeTile } from ${JSON.stringify(shaderURL)};
   import { encodePackedGaussianChunk } from ${JSON.stringify(packedURL)};
   const checkMerge = ${checkMerge.toString()};
+  const checkRadixOrder = ${checkRadixOrder.toString()};
   window.run = (${fixture.toString()})({ createGaussianSplatRenderer, createGaussianContourResolve, decodeGaussianPly,
-    gaussianSplatWorld, checkMerge, mergeDepthShader, mergeTile, encodePackedGaussianChunk });
+    gaussianSplatWorld, checkMerge, checkRadixOrder, mergeDepthShader, mergeTile, encodePackedGaussianChunk });
   </script>`);
   const chrome = spawn(process.env.INK_TEST_WEBGPU, ['--headless', '--no-first-run', '--disable-background-networking',
     '--allow-file-access-from-files', '--enable-unsafe-webgpu', '--remote-debugging-port=0',
@@ -62,7 +63,7 @@ test('WebGPU keeps a multi-tile Gaussian order deterministic after offscreen cul
   assert.equal(response.error, undefined, JSON.stringify(response.error));
   assert.equal(response.result.exceptionDetails, undefined, JSON.stringify(response.result.exceptionDetails));
   const { first, empty, rasterOnly, edge, small, repeated, alternate, split, filtered, exact, projected, local, trimmed, resident,
-    contours, merge, packed, validation } = response.result.result.value;
+    contours, merge, radix, packed, validation } = response.result.result.value;
   assert.equal(validation, null);
   assert.equal(first.profile.visible, 692);
   assert.equal(first.profile.sortCapacity, 1024);
@@ -97,6 +98,12 @@ test('WebGPU keeps a multi-tile Gaussian order deterministic after offscreen cul
   assert.equal(split.profile.visible, first.profile.visible);
   assert.equal(packed.profile.visible, split.profile.visible);
   assert.deepEqual(packed.pixel, split.pixel);
+  assert.equal(radix.dense, 20992);
+  assert.equal(radix.split, 20991);
+  assert.equal(radix.retained, 20990);
+  assert.equal(radix.sparse, 6144);
+  assert.equal(radix.empty, 0);
+  assert.equal(radix.small, 17);
   assert.equal(merge.checkedKeys, 3639);
   assert.equal(merge.initial.profile.staticOrderReused, false);
   assert.equal(merge.cached.profile.staticOrderReused, true);
@@ -160,7 +167,7 @@ test('WebGPU keeps a multi-tile Gaussian order deterministic after offscreen cul
 });
 
 async function fixture({ createGaussianSplatRenderer, createGaussianContourResolve, decodeGaussianPly, gaussianSplatWorld,
-  checkMerge, mergeDepthShader, mergeTile, encodePackedGaussianChunk }) {
+  checkMerge, checkRadixOrder, mergeDepthShader, mergeTile, encodePackedGaussianChunk }) {
   const adapter = await navigator.gpu.requestAdapter();
   const requiredFeatures = adapter.features.has('timestamp-query') ? ['timestamp-query'] : [];
   const device = await adapter.requestDevice({ requiredFeatures });
@@ -239,6 +246,7 @@ async function fixture({ createGaussianSplatRenderer, createGaussianContourResol
   scenery.dispose();
   transient.dispose();
   merge.checkedKeys = await checkMerge(device, mergeDepthShader, mergeTile);
+  const radix = await checkRadixOrder(device, createGaussianSplatRenderer, encodePackedGaussianChunk);
   const colors = world([row(0, 2, red), row(0, 2, blue)]).data;
   const active = renderer.uploadChunk(colors, { order: 5, capacity: 512 });
   const other = renderer.uploadChunk(colors.slice(0, 16), { order: 5 });
@@ -412,7 +420,7 @@ fn adaptPoint(point: Point, order: u32) -> Point {
   readback.destroy();
   image.destroy();
   return { first, empty, rasterOnly, edge, small, repeated, alternate, split, filtered, exact, projected, local, trimmed, resident,
-    contours, merge, packed, validation: error ? error.message : null };
+    contours, merge, radix, packed, validation: error ? error.message : null };
 }
 
 async function checkMerge(device, code, mergeTile) {
@@ -468,4 +476,93 @@ async function checkMerge(device, code, mergeTile) {
     }
   }
   return checked;
+}
+
+
+// Observe the actual renderer's output buffer, including its retained merge,
+// and verify every sorted identity against the source rows.
+async function checkRadixOrder(device, createRenderer, encodePackedChunk) {
+  const create = device.createBuffer.bind(device);
+  const renderer = await createRenderer(device);
+  const target = device.createTexture({ size: [16,16], format: renderer.format,
+    usage: GPUTextureUsage.RENDER_ATTACHMENT });
+  let order;
+  device.createBuffer = options => {
+    if (options.label !== 'Gaussian depth order' || order) return create(options);
+    order = create({ ...options, usage: options.usage | GPUBufferUsage.COPY_SRC });
+    return order;
+  };
+  function rows(length) {
+    const data = new Float32Array(length * 16);
+    for (let i = 0; i < length; i++) {
+      const offset = i * 16;
+      data[offset + 2] = i % 5 - 2;
+      data[offset + 3] = .5;
+      data[offset + 4] = data[offset + 8] = data[offset + 10] = .001;
+      data[offset + 7] = 0x2f7faa;
+    }
+    return data;
+  }
+  const world = { bg: [0,0,0], radius: 4, cam: { target: [0,0,0], dist: 10, yaw: 0, pitch: 0 } };
+  const a = rows(9216), b = rows(9216), c = rows(2048), d = rows(512);
+  const high = renderer.uploadChunk(a, { order: 0xffffffff });
+  const low = renderer.uploadChunk(b, { order: 1 });
+  const packed = renderer.uploadPackedChunk(encodePackedChunk(c), { count: c.length / 16, order: 0x80000000 });
+  const moving = renderer.uploadChunk(d, { order: 14, transient: true });
+  const source = new Map([[high,a],[low,b],[packed,c],[moving,d]]);
+  async function check(chunks, reused = false) {
+    const expected = [];
+    for (const chunk of chunks) {
+      const data = source.get(chunk);
+      for (let i = 0; i < chunk.count; i++)
+        if (data[i * 16 + 3] > 0) expected.push([data[i * 16 + 2], chunk.order, i]);
+    }
+    expected.sort((a,b) => a[0]-b[0] || a[1]-b[1] || a[2]-b[2]);
+    const result = await renderer.renderChunks(target, world, chunks, { profile: true, ortho: true });
+    if (result.visible !== expected.length || result.staticOrderReused !== reused)
+      throw new Error('Unexpected Gaussian radix visibility or retained order');
+    if (!expected.length) return 0;
+    const read = create({ size: expected.length * 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    try {
+      const encoder = device.createCommandEncoder();
+      encoder.copyBufferToBuffer(order, 0, read, 0, read.size);
+      device.queue.submit([encoder.finish()]);
+      await read.mapAsync(GPUMapMode.READ);
+      const keys = new Uint32Array(read.getMappedRange());
+      for (let i = 0; i < expected.length; i++) {
+        if (keys[i * 4 + 1] !== expected[i][1] || keys[i * 4 + 2] !== expected[i][2])
+          throw new Error('Incorrect Gaussian radix order at row ' + i);
+      }
+      return expected.length;
+    } finally {
+      read.destroy();
+    }
+  }
+  try {
+    const chunks = [moving, high, packed, low];
+    const dense = await check(chunks);
+    d[3] = 0;
+    renderer.updateChunk(moving, d);
+    const split = await check(chunks);
+    d[19] = 0;
+    renderer.updateChunk(moving, d);
+    const retained = await check(chunks, true);
+    for (const [data, chunk] of [[a,high],[b,low]]) {
+      for (let i = 0; i < data.length; i += 16) if ((i / 16) % 3) data[i + 3] = 0;
+      renderer.updateChunk(chunk, data);
+    }
+    const sparse = await check([high,low]);
+    a.fill(0); b.fill(0);
+    renderer.updateChunk(high, a);
+    renderer.updateChunk(low, b);
+    const empty = await check([high,low]);
+    a.set(rows(17));
+    renderer.updateChunk(high, a.subarray(0,17 * 16));
+    const small = await check([high]);
+    return { dense, split, retained, sparse, empty, small };
+  } finally {
+    device.createBuffer = create;
+    renderer.dispose();
+    target.destroy();
+  }
 }
