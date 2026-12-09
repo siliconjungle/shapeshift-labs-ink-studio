@@ -2,6 +2,12 @@ import { captureTransparency } from './selective-transparency.mjs';
 
 export const sortTile = 256;
 const lanes = sortTile / 2;
+const shrinkOrdinary = (ray, local, contours) => !ray && !local && !contours;
+// The atlas uses style IDs 1 through 64. Ordinary Gaussians have style zero.
+const opacityBoundsTag = 128;
+const opacityBoundsSteps = 64;
+const gaussianOpacityCutoff = 0.004;
+const compensatedOpacityCutoff = 1 / 65536;
 
 const camera = (ray, local, contours, art) => /* wgsl */ `
 struct Camera {
@@ -129,7 +135,7 @@ fn project(point: Point, xyz: vec3f, depth: f32) -> Ellipse {
   var ellipse: Ellipse;
   if (!(depth >= camera.clip.x && depth <= camera.clip.y)) { return ellipse; }
   let compensated = camera.clip.w > 0.0;
-  let minimum = select(0.004, 0.0000152587890625, compensated);
+  let minimum = select(${gaussianOpacityCutoff}, ${compensatedOpacityCutoff}, compensated);
   if (point.position.w < minimum) { return ellipse; }
   let viewport = camera.viewport.xy;
   let focal = camera.viewport.z;
@@ -160,7 +166,7 @@ fn project(point: Point, xyz: vec3f, depth: f32) -> Ellipse {
   if (!(alpha >= minimum)) { return ellipse; }
   let style = select(0u,u32(point.covariance1.w),chunk.identity.y != 0u);
   ${contours ? 'let flags = select(u32(point.covariance1.w + 0.5),0u,chunk.identity.y != 0u);' : ''}
-  let rgb = u32(point.covariance0.w) | (style << 24u) ${contours ? '| (((flags >> 4u) & 1u) << 31u)' : ''};
+  ${shrinkOrdinary(ray, local, contours) ? 'var' : 'let'} rgb = u32(point.covariance0.w) | (style << 24u) ${contours ? '| (((flags >> 4u) & 1u) << 31u)' : ''};
   let reach = select(3.0,point.extra.x,style > 0u);
   ${ray ? `
   if (perspective && style == 0u) {
@@ -211,6 +217,16 @@ fn project(point: Point, xyz: vec3f, depth: f32) -> Ellipse {
   let yyz = dot(jy,axial);
   let slopeZ = vec2f(yy*xxz-xy*yyz,xx*yyz-xy*xxz)/(major*minor);
   let depthModel = vec4f(select(slopeZ,vec2f(0),style > 0u),3.0*sqrt(max(0.0,dot(-back,axial))),depth);
+  ` : ''}
+  ${shrinkOrdinary(ray, local, contours) ? `
+  if (style == 0u && alpha < minimum * exp(4.5) && minor > 4.0 / 9.0) {
+    // Keep the original axes and encode the rounded-up fraction in the style
+    // byte. A half-pixel guard leaves room for subpixel raster rounding.
+    let cutoff = sqrt(max(0.0, log(alpha / minimum) / 4.5));
+    let scale = min(1.0, cutoff + 0.5 / (3.0 * sqrt(minor)) + 0.001);
+    let steps = u32(ceil(${opacityBoundsSteps}.0 * scale));
+    if (steps < ${opacityBoundsSteps}u) { rgb |= (${opacityBoundsTag}u | steps) << 24u; }
+  }
   ` : ''}
   return Ellipse(center, reach * sqrt(major) * axis,
     reach * sqrt(minor) * vec2f(-axis.y, axis.x), rgb, alpha${ray ? ',vec4f(0),vec4f(0),vec4f(0)' : ''}${local ? ',depthModel' : ''}${contours ? ',nativeCenter,nativeX,nativeY' : ''});
@@ -448,10 +464,20 @@ fn vertex(@builtin(vertex_index) id: u32, @builtin(instance_index) instance: u32
   let axisY = select(ellipse.axisY, ellipse.nativeY, nativeGrid);
   let viewport = camera.viewport.xy * select(1.0, .5, nativeGrid);
   ` : 'let center = ellipse.center; let axisX = ellipse.axisX; let axisY = ellipse.axisY; let viewport = camera.viewport.xy;'}
-  let position = (center + uv.x * axisX + uv.y * axisY) / viewport;
-  let color = unpack4x8unorm(ellipse.rgb);
+  ${shrinkOrdinary(ray, local, contours) ? `
+  var style = ellipse.rgb >> 24u;
+  var quad = uv;
+  if ((style & ${opacityBoundsTag}u) != 0u) {
+    quad *= f32(style & ${opacityBoundsSteps - 1}u) * (1.0 / ${opacityBoundsSteps}.0);
+    style = 0u;
+  }
+  ` : `
   let style = (ellipse.rgb >> 24u) ${contours ? '& 127u' : ''};
-  var sampleUV = uv;
+  let quad = uv;
+  `}
+  let position = (center + quad.x * axisX + quad.y * axisY) / viewport;
+  let color = unpack4x8unorm(ellipse.rgb);
+  var sampleUV = quad;
   if (style != 0u) {
     let parameters = footprints.parameters[(style-1u)*2u];
     let reach = footprints.parameters[(style-1u)*2u+1u].y / 1.1774100225;
@@ -487,7 +513,7 @@ fn fragment(input: Vertex) -> ${contours ? 'Fragment' : '@location(0) vec4f'} {
     let delta = p-r*depth;
     power = -.5*dot(delta,delta);
   }` : ''}
-  let minimum = select(0.004,0.0000152587890625,camera.clip.w > 0.0);
+  let minimum = select(${gaussianOpacityCutoff}, ${compensatedOpacityCutoff}, camera.clip.w > 0.0);
   var coverage = exp(power);
   if (input.style != 0u) {
     coverage = footprintCoverage(input.style,input.uv);
