@@ -10,7 +10,7 @@
     if(!tree?.grid || !Array.isArray(tree.leaves) || !['dualContour','surfaceNets'].includes(method) ||
       !integer(maxSamples,1,14000000)||!integer(maxSegments,1,13000000))
       throw new Error('Voxel transitions need a signed octree and bounded extraction');
-    const {grid,bounds,edge,spacing}=tree,{find,world,field,iso,normal,refine}=grid,
+    const {grid,bounds,edge,spacing}=tree,{find,world,readField=grid.field,iso,normal,refine}=grid,
       row=edge+1, plane=row*row, volume=row*plane,
       seen=new Set(), cache=new Map(), active=new Map(), surfaces=[],
       work={samples:0,segments:0,crossings:0,transitionFaces:0,transitionTriangles:0};
@@ -18,7 +18,7 @@
     function evaluate(x,y,z){
       if(work.samples>=maxSamples) throw new Error('Voxel transitions exceed the signed sample budget');
       work.samples++;
-      const d=field(x,y,z)-iso;
+      const d=readField(x,y,z)-iso;
       if(!Number.isFinite(d)) throw new Error('Voxel transition field must be finite');
       return d;
     }

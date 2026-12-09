@@ -5,6 +5,7 @@
 
   const metadata = new WeakMap();
   const emptyTags = Object.freeze({ objectId: '', materialId: '', color: null });
+  const readUntagged = () => emptyTags;
   const untagged = Object.freeze({ work: 1, objects: [], materials: [] });
   const info = source => metadata.get(source) ?? untagged;
   const evaluate = source => typeof source === 'function' ? source : source.sample.bind(source);
@@ -14,10 +15,10 @@
     return value;
   }
 
-  function field(sample, extent, { read, work = 1, objects = [], materials = [] } = {}) {
+  function field(sample, extent, { read, work = 1, objects = [], materials = [] } = {}, compile) {
     if (work > 4096) throw new RangeError('Signed field exceeds its composition budget');
     const box = P.data.freeze(bounds(extent));
-    metadata.set(sample, P.data.freeze({ read, work, objects, materials }));
+    metadata.set(sample, P.data.freeze({ read, work, objects, materials, compile }));
     return Object.freeze(Object.assign(sample, { bounds: box }));
   }
 
@@ -25,10 +26,45 @@
     return bounds(override ?? source?.bounds ?? (source?.lo && { min: source.lo, max: source.hi }));
   }
 
+  function bricks(source, time, channel, fallback) {
+    const { compile, work } = info(source);
+    if (!compile || work < 16) return fallback;
+    // Dense jobs amortize compilation. Sparse queries use the ordinary
+    // evaluator until they have revisited the same brick.
+    const { min, max } = source.bounds;
+    const size = max.map((end, i) => end - min[i]);
+    const edge = Math.max(...size) / 16, radius = Math.sqrt(3) * edge / 2;
+    if (!(edge > 0) || !Number.isFinite(radius)) return fallback;
+    const [nx, ny, nz] = size.map(length => Math.ceil(length / edge));
+    const plans = new Array(nx * ny * nz);
+    const [left, bottom, back] = min;
+    let attempts = 0, foundPruning = false, exhausted = false;
+    return (x, y, z) => {
+      if (exhausted) return fallback(x, y, z, time);
+      const ix = Math.floor((x-left)/edge), iy = Math.floor((y-bottom)/edge), iz = Math.floor((z-back)/edge);
+      if (!(ix >= 0 && ix < nx && iy >= 0 && iy < ny && iz >= 0 && iz < nz)) return fallback(x, y, z, time);
+      const index = ix + nx * (iy + ny * iz);
+      let plan = plans[index];
+      if (typeof plan !== 'function') {
+        const visits = plan ?? 0;
+        if (visits < 7) {
+          plans[index] = visits + 1;
+          return fallback(x, y, z, time);
+        }
+        const brick = compile(left+(ix+.5)*edge, bottom+(iy+.5)*edge, back+(iz+.5)*edge, radius, time);
+        // Overlapping operands may offer no useful pruning at this scale.
+        if (brick.pruned) foundPruning = true;
+        else if (!foundPruning && ++attempts >= 12) exhausted = true;
+        plan = plans[index] = brick.pruned ? brick[channel] ?? readUntagged : fallback;
+      }
+      return plan(x, y, z, time);
+    };
+  }
+
   function sampler(source, time = 0) {
     if (!P.graphTypes.validator('field')(source) || !Number.isFinite(time))
       throw new TypeError('Signed distance sampling needs a field and finite time');
-    const sample = evaluate(source), { work } = info(source);
+    const sample = bricks(source, time, 'sample', evaluate(source)), { work } = info(source);
     let remaining = 120e6;
     return (x, y, z) => {
       remaining -= work;
@@ -48,11 +84,12 @@
   function tagSampler(source, time = 0) {
     const { read, work } = info(source);
     if (!read) return null;
+    const sample = bricks(source, time, 'read', read);
     let remaining = 120e6;
     return (x, y, z) => {
       remaining -= work;
       if (remaining < 0) throw new RangeError('Signed field exceeds its attribute sampling work budget');
-      return read(x, y, z, time);
+      return sample(x, y, z, time);
     };
   }
 
@@ -65,16 +102,18 @@
       pigment = pigment.slice(0, 3);
     }
     const rgb = pigment === undefined ? null : P.data.freeze(color(pigment));
-    const { read, work, objects, materials } = info(source), sample = evaluate(source);
+    const { read, work, objects, materials, compile } = info(source), sample = evaluate(source);
     const apply = previous => ({ objectId: objectId || previous.objectId, materialId: materialId || previous.materialId,
       color: rgb ?? previous.color });
-    const tagged = read ? (x, y, z, time) => apply(read(x, y, z, time)) : (() => {
-      const fixed = Object.freeze(apply(emptyTags));
-      return () => fixed;
-    })();
+    const fixed = Object.freeze(apply(emptyTags));
+    const withoutReader = read ? () => apply(emptyTags) : () => fixed;
+    const tagged = reader => reader ? (x, y, z, time) => apply(reader(x, y, z, time)) : withoutReader;
     return field((x, y, z, time) => scalar(sample(x, y, z, time)), extent(source), {
-      read: tagged, work: work + 1, objects: objectId ? [objectId] : objects, materials: materialId ? [materialId] : materials
-    });
+      read: tagged(read), work: work + 1, objects: objectId ? [objectId] : objects, materials: materialId ? [materialId] : materials
+    }, compile && ((x, y, z, radius, time) => {
+      const plan = compile(x, y, z, radius, time);
+      return { ...plan, read: tagged(plan.read) };
+    }));
   }
 
   function shape(kind, { center = [0, 0, 0], radius = .7, half = [.6, .6, .6], round = 0,
@@ -88,7 +127,7 @@
       sd = S.ball([0, 0, 0], radius, null, held).sd;
     } else if (kind === 'box' && vector(half, 3) && half.every(positive) && range(round, 0, Math.min(...half))) {
       dimensions = half.slice();
-      sd = S.box([0, 0, 0], half, null, { ...held, rd: round }).sd;
+      sd = S.box([0, 0, 0], dimensions, null, { ...held, rd: round }).sd;
     } else if (kind === 'torus' && positive(major) && positive(minor) && minor < major) {
       dimensions = [major + minor, minor, major + minor];
       sd = S.torus([0, 0, 0], major, minor, null, held).sd;
@@ -104,21 +143,35 @@
       };
     } else throw new RangeError('Invalid sphere, rounded box, torus, capsule or cylinder dimensions');
     const b = { min: dimensions.map(n => -n * 1.002), max: dimensions.map(n => n * 1.002) };
-    const solid = field(sd, b);
+    const solid = field(sd, b, undefined, (x, y, z, radius) => {
+      const distance = sd(x, y, z);
+      // Native primitives are 1-Lipschitz. Pad the radius for arithmetic
+      // at brick boundaries and accumulated affine roundoff.
+      const reach = radius + 1e-12 * Math.max(1, Math.abs(x), Math.abs(y), Math.abs(z), radius, Math.abs(distance));
+      return Number.isFinite(distance) && Number.isFinite(reach)
+        ? { sample: sd, low: distance-reach, high: distance+reach } : { sample: sd, low: -Infinity, high: Infinity };
+    });
     return center.some(Boolean) || rotation.some(Boolean) ? transformSDF(solid, { position: center, rotation }) : solid;
   }
 
   function transformSDF(source, { bounds: explicitBounds, ...options } = {}) {
     const pose = T.local(options), scale = T.distanceScale(pose), inverse = K.M.inv(pose.R), domain = extent(source, explicitBounds);
     if (!P.graphTypes.validator('field')(source)) throw new TypeError('Transform needs a signed field');
-    const sample = evaluate(source), { read, work, objects, materials } = info(source);
+    const sample = evaluate(source), { read, work, objects, materials, compile } = info(source);
     const local = fn => (x, y, z, time) => {
       const a = x - pose.t[0], b = y - pose.t[1], c = z - pose.t[2];
       return fn(inverse[0] * a + inverse[1] * b + inverse[2] * c,
         inverse[3] * a + inverse[4] * b + inverse[5] * c, inverse[6] * a + inverse[7] * b + inverse[8] * c, time);
     };
+    const toLocal = local((x, y, z) => [x, y, z]);
     return field(local((x, y, z, time) => scalar(sample(x, y, z, time)) * scale), T.bounds(pose, domain),
-      { read: read && local(read), work: work + 1, objects, materials });
+      { read: read && local(read), work: work + 1, objects, materials }, compile && ((x, y, z, radius, time) => {
+        const [a, b, c] = toLocal(x, y, z);
+        const reach = (radius + 1e-12 * Math.max(1, Math.abs(x), Math.abs(y), Math.abs(z))) / scale;
+        const plan = compile(a, b, c, reach, time);
+        return { sample: local((x, y, z, t) => plan.sample(x, y, z, t) * scale), read: plan.read && local(plan.read),
+          low: plan.low*scale, high: plan.high*scale, pruned: plan.pruned };
+      }));
   }
 
   function combine(sources, { operation = 'union' } = {}) {
@@ -144,26 +197,55 @@
       }
       Object.assign(bound, domain);
     }
-    const evaluations = sources.map(evaluate), definitions = sources.map(info);
+    const definitions = sources.map(info), body = subtract ? definitions[0] : undefined;
     const work = definitions.reduce((sum, item) => sum + item.work, 1);
-    const take = (x, y, z, time, tags) => {
+    const { sample, read } = foldOperands(sources.map(evaluate), definitions, union, body);
+    return field(sample, bound, {
+      work, read,
+      objects: (subtract ? definitions.slice(0, 1) : definitions).flatMap(item => item.objects),
+      materials: definitions.flatMap(item => item.materials)
+    }, definitions.every(item => item.compile) ? (x, y, z, radius, time) => {
+      const plans = definitions.map((item, i) => {
+        const plan = item.compile(x, y, z, radius, time);
+        return subtract && i !== 0 ? { ...plan, negative: true, low: -plan.high, high: -plan.low } : plan;
+      });
+      let low = plans[0].low, high = plans[0].high;
+      for (let i = 1; i < plans.length; i++) {
+        low = fold(low, plans[i].low);
+        high = fold(high, plans[i].high);
+      }
+      // Strict separation also preserves the first operand on a tie.
+      const selected = plans.filter(plan => union ? plan.low <= high : plan.high >= low);
+      const pruned = selected.length < plans.length || plans.some(plan => plan.pruned);
+      const evaluator = pruned ? foldOperands(selected.map(plan => plan.sample), selected, union, body, true) : { sample, read };
+      return { ...evaluator, low, high, pruned };
+    } : undefined);
+  }
+
+  function foldOperands(evaluations, definitions, union, body, compiled = false) {
+    const firstNegative = definitions[0].negative === true, subtract = body !== undefined;
+    if (compiled && evaluations.length === 1 && !firstNegative) {
+      return { sample: evaluations[0], read: definitions[0].read };
+    }
+    function take(x, y, z, time, tags) {
       let best = scalar(evaluations[0](x, y, z, time)), winner = 0;
+      if (firstNegative) best = -best;
       for (let i = 1; i < evaluations.length; i++) {
         const distance = scalar(evaluations[i](x, y, z, time)), candidate = subtract ? -distance : distance;
-        if (union ? candidate < best : candidate > best) { best = candidate; winner = i; }
+        if (union ? candidate < best : candidate > best) {
+          best = candidate;
+          winner = i;
+        }
       }
       if (!tags) return best;
       const selected = definitions[winner].read?.(x, y, z, time);
-      if (!subtract || winner === 0) return selected ?? emptyTags;
-      const body = definitions[0].read?.(x, y, z, time) ?? emptyTags;
-      return selected ? { objectId: body.objectId, materialId: selected.materialId || body.materialId,
-        color: selected.color ?? body.color } : body;
-    };
-    return field((x, y, z, time) => take(x, y, z, time, false), bound, {
-      work, read: definitions.some(item => item.read) ? (x, y, z, time) => take(x, y, z, time, true) : undefined,
-      objects: (subtract ? definitions.slice(0, 1) : definitions).flatMap(item => item.objects),
-      materials: definitions.flatMap(item => item.materials)
-    });
+      if (!subtract || winner === 0 && !firstNegative) return selected ?? emptyTags;
+      const base = body.read?.(x, y, z, time) ?? emptyTags;
+      return selected ? { objectId: base.objectId, materialId: selected.materialId || base.materialId,
+        color: selected.color ?? base.color } : base;
+    }
+    return { sample: (x, y, z, time) => take(x, y, z, time, false),
+      read: (body?.read || definitions.some(item => item.read)) ? (x, y, z, time) => take(x, y, z, time, true) : undefined };
   }
 
   function repeat(source, { count = [2, 1, 1], spacing = [1.5, 1.5, 1.5], center = [0, 0, 0], idPrefix = '' } = {}) {
@@ -236,12 +318,14 @@
 
   function boundSDF(source, domain) {
     if (!P.graphTypes.validator('field')(source)) throw new TypeError('Bounds need a signed field');
-    const sample = evaluate(source), { work, ...tags } = info(source);
-    return field((x, y, z, time) => scalar(sample(x, y, z, time)), domain, { ...tags, work: work + 1 });
+    const sample = evaluate(source), { work, compile, ...tags } = info(source);
+    return field((x, y, z, time) => scalar(sample(x, y, z, time)), domain, { ...tags, work: work + 1 }, compile);
   }
 
   Object.assign(A, { shape, boundSDF, transformSDF, combineSDF: combine, sdfMesh, facetedSDF, sdfSlices: slices,
     repeatSDF: repeat, symmetrySDF: symmetry, tagSDF: tag, sdfTags: tagSampler, sdfTagCatalog: tagCatalog,
     sdfExtent: extent, sdfSampler: sampler });
-  Object.assign(P.sceneGraphSupport, { sdfExtent: extent, sdfSampler: sampler, boundedSDF: field });
+  Object.assign(P.sceneGraphSupport, { sdfExtent: extent, sdfSampler: sampler,
+    boundedSDF: (sample, extent, options) => field(sample, extent, options),
+    sdfBrickSampler: source => bricks(source, undefined, 'sample', source) });
 })(KIT);

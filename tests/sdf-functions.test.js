@@ -66,6 +66,47 @@ test('finite off-center repeats, mirrors, and subtraction preserve deterministic
   assert.throws(() => A.repeatSDF(ball, { count: [32, 32, 1], spacing: [1, 1, 1], center: [0, 0, 0] }), /256 copies/);
 });
 
+test('compiled CSG bricks preserve exact distances, tied cut materials and octree output', () => {
+  const half = [2.5, 1.2, .65];
+  const body = A.tagSDF(A.shape('box', { half, round: .1 }),
+    { objectId: 'plate', materialId: 'iron' });
+  const cutter = A.shape('sphere', { radius: .27 });
+  const cut = materialId => A.repeatSDF(A.tagSDF(cutter, { materialId }),
+    { count: [9, 1, 1], spacing: [.53, 1, 1] });
+  const holes = A.combineSDF([body, cut('gold'), cut('red')], { operation: 'subtract' });
+  const model = A.combineSDF([holes, A.shape('box', { half: [2.35, 1.15, .6] })], { operation: 'intersection' });
+  const source = A.transformSDF(model, { scale: [-1.15, .85, 1.9], rotation: [0, .34, .11] });
+  let foreignCalls = 0;
+  const sentinel = A.boundSDF(() => { foreignCalls++; return 1e6; }, source.bounds);
+  const control = A.combineSDF([source, sentinel]);
+  const sample = A.sdfSampler(source), read = A.sdfTags(source), ordinaryRead = A.sdfTags(control);
+  for (let i = 0; i < 16; i++) {
+    assert.equal(sample(0, 0, 0), source(0, 0, 0));
+    assert.deepEqual(read(0, 0, 0), { objectId: 'plate', materialId: 'gold', color: null });
+  }
+  // A field and its cached brackets own the dimensions they were built with.
+  half[0] = .2;
+  assert(body(1, 0, 0) < 0);
+  for (let i = 0; i < 20; i++) {
+    const center = source.bounds.min.map((min, axis) =>
+      min + (source.bounds.max[axis] - min) * (.5 + .49 * Math.sin((i + 1) * (axis + 1) * 1.12)));
+    for (let j = 0; j < 13; j++) {
+      const point = center.map((k, axis) => k + .003 * Math.cos(j * (axis + 1)));
+      assert.equal(sample(...point), source(...point));
+      assert.deepEqual(read(...point), ordinaryRead(...point));
+    }
+  }
+  assert.equal(foreignCalls, 20 * 13);
+
+  const geometry = P.geometry;
+  const options = { minDepth: 2, maxDepth: 4 };
+  const accelerated = geometry.adaptiveSurface(source, source.bounds, options);
+  const original = geometry.adaptiveSurface((x, y, z) => source(x, y, z), source.bounds, options);
+  assert(accelerated.triangles.length > 0);
+  for (const key of ['points', 'normals', 'triangles', 'work']) assert.deepEqual(accelerated[key], original[key]);
+  assert.deepEqual(accelerated.tree.work, original.tree.work);
+});
+
 test('saved material sends one field to the renderer, pigment scatter and the ID slice stack', () => {
   const material = JSON.parse(JSON.stringify(Ink.openMaterialGraph(graph(), { id: 'sdf-functions-test' })));
   const runner = Ink.createGraphProject(material);
