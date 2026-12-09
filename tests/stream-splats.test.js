@@ -9,6 +9,43 @@ const {spawnSync}=require('node:child_process');
 const cli=path.resolve(__dirname,'../cli/ink-studio.js');
 const {chunkId}=require('../cli/gaussian-pack-files.js');
 
+test('indexed boundary LOD edits retain material labels through a cross-cell move', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ink-stream-lod-'));
+  t.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  const {writeGaussianPack} = await import('../scripts/pack-gaussian-chunks.mjs');
+  const world = {
+    count: 7, data: new Float32Array(7 * 16), bg: [19, 30, 42], radius: 8,
+    cam: {target: [.2, .2, .2], yaw: .3, pitch: .2, dist: 7},
+    renderMetadata: {materialIds: Uint32Array.of(5, 6, 6, 2, 2, 3, 3)}
+  };
+  [.1, .12, .18, 1.1, 1.12, 1.15, 1.17].forEach((x, i) =>
+    world.data.set([x, .2, .2, .8, .012, 0, 0, 0x0102ff, .023, 0, .013], i * 16));
+  const packed = await writeGaussianPack(world, root, {cellSize: 1, voxelSizes: [.5, 0], lod: 'boundary'});
+  const [source, destination] = packed.chunks;
+  assert.deepEqual(destination.lodMaterials, [[0, 2], [2, 3]]);
+  const main = path.join(root, 'manifest.json');
+  const patch = path.join(root, 'patch.json');
+  const read = () => JSON.parse(fs.readFileSync(main));
+  function run(...args) {
+    const result = spawnSync(process.execPath, [cli, 'stream-splats', ...args], {encoding: 'utf8'});
+    assert.equal(result.status, 0, result.stderr);
+  }
+  run('index', main);
+  const indexed = read();
+  fs.writeFileSync(patch, JSON.stringify({
+    format: 'ink-studio/stream-splat-patch', version: 1, asset: indexed.edit.asset, epoch: indexed.epoch,
+    edits: [{id: source.id + '/0', translate: [1, 0, 0]}]
+  }));
+  run('edit', main, patch);
+  const edited = read();
+  assert.equal(edited.packing.lod, 'boundary');
+  const [before, after] = edited.chunks;
+  assert.deepEqual(before.lodMaterials, [[0, 6]]);
+  assert.deepEqual(after.lodMaterials, [[0, 2], [2, 3], [4, 5]]);
+  assert.deepEqual(after.levels.map(level => level.splats), [3, 5]);
+  assert.deepEqual(edited.edit.redirects, [[source.id + '/0', destination.id]]);
+});
+
 test('indexed chunk edits keep moved addresses and avoid reading unrelated payloads',async t=>{
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'ink-stream-edits-'));
   t.after(()=>fs.rmSync(root,{recursive:true,force:true}));

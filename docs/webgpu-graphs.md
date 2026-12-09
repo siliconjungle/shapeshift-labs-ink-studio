@@ -300,6 +300,15 @@ Serve the manifest and its files together over HTTP. Code can use
 `packGaussianChunks(world, { layer: index => 'foliage', ...settings })`
 to assign layer IDs before writing a pack.
 
+Use `--lod boundary` or `{ lod: 'boundary' }` to keep authored
+`world.renderMetadata.materialIds` separate within each voxel. For
+unlabeled rows, the packer can split on large pigment changes. It also
+checks each group for gaps between visible footprints and weights the
+fit by opacity and projected area. The pack retains material IDs so
+`stream-splats edit` can rebuild the same kind of tiers.
+Boundary-aware tiers can keep more splats at the same voxel size. Use
+larger voxels if you need to fit the same splat budget.
+
 Use `--encoding irc1` to write order-preserving `.irc` payloads. IRC1
 defaults to bounded position and covariance quantization. Add `--lossless`
 to preserve every packed float bit. The programmatic options are

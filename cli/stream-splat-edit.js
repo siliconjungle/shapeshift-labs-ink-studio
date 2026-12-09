@@ -47,16 +47,17 @@ function readBytes(file, limit, exact) {
 
 const read = (file, size = maxFile) => JSON.parse(readBytes(file, size));
 function config(input) {
-  if (!fields(input, ['cellSize','voxelSizes','encoding','lossless']))
+  if (!fields(input, ['cellSize','voxelSizes','encoding','lossless','lod']))
     throw new TypeError('Editable packs need recorded cell size and voxel tiers');
-  const { cellSize, voxelSizes, encoding = 'raw', lossless = encoding !== 'raw' } = input;
+  const { cellSize, voxelSizes, encoding = 'raw', lossless = encoding !== 'raw', lod = 'moment' } = input;
   if (!range(cellSize, .00001, 1e6) || !Array.isArray(voxelSizes) || !integer(voxelSizes.length, 1, 16) ||
       voxelSizes.at(-1) !== 0 || !voxelSizes.slice(0,-1).every((n,i) => range(n,.000001,1e6) &&
         (!i || Number.isInteger(voxelSizes[i-1]/n) && voxelSizes[i-1]/n >= 2)) ||
       !['raw','irc1','gpu1'].includes(encoding) || typeof lossless !== 'boolean' ||
-      (lossless && encoding === 'raw') || (!lossless && encoding === 'gpu1'))
-    throw new RangeError('Invalid edit grid, nested voxel tiers, or encoding');
-  return { cellSize, voxelSizes: voxelSizes.slice(), encoding, lossless };
+      (lossless && encoding === 'raw') || (!lossless && encoding === 'gpu1') ||
+      (lod !== 'moment' && lod !== 'boundary'))
+    throw new RangeError('Invalid edit grid, nested voxel tiers, encoding, or LOD mode');
+  return { cellSize, voxelSizes: voxelSizes.slice(), encoding, lossless, ...(lod === 'boundary' && {lod}) };
 }
 
 function paths(manifest) {
@@ -136,13 +137,16 @@ function readChunk(directory, api, manifest, chunk) {
     locked = chunk.locked ?? [];
   }
   const pinned = new Set(locked), rows = new Map();
+  const runs = chunk.lodMaterials;
+  let run = 0, material = 0;
   for (const [i,id] of ids.entries()) {
     const dataRow = data.subarray(i*stride,(i+1)*stride);
     const slot = dataRow[11];
     if (!dataRow.every(Number.isFinite) || dataRow[3]<0 ||
         !integer(slot,0,64) || slot && (!chunk.footprints || !manifest.footprints?.[slot-1] || dataRow[12]<=0))
       throw new RangeError('Invalid static Gaussian row in ' + chunk.id);
-    rows.set(id,{data:dataRow,locked:pinned.has(i)});
+    if (runs?.[run]?.[0] === i) material = runs[run++][1];
+    rows.set(id,{data:dataRow,locked:pinned.has(i),material});
   }
   return { rows, bytes, count:level.splats };
 }
@@ -241,7 +245,7 @@ function edit(api, kit, manifest, directory, patch) {
         if (known && gridKey(known.layer,known.cell)!==key) throw new Error('Conflicting Gaussian chunk identity');
         before.rows.delete(id);
       }
-      cell(destination,{id:destination,layer,cell:position}).rows.set(id,{data,locked:true});
+      cell(destination,{id:destination,layer,cell:position}).rows.set(id,{...row,data,locked:true});
       grid.set(key,destination);
       if (destination===origin) redirects.delete(id);
       else redirects.set(id,destination);
@@ -261,18 +265,21 @@ function edit(api, kit, manifest, directory, patch) {
       continue;
     }
     const data=new Float32Array(rows.size*stride), protect=new Uint8Array(rows.size), locked=[], ids=[];
+    const materials = packing.lod === 'boundary' ? new Uint32Array(rows.size) : undefined;
     let slots=false, i=0;
-    for (const [id,{data:row,locked:pinned}] of rows) {
+    for (const [id,{data:row,locked:pinned,material}] of rows) {
       data.set(row,i*stride);
       ids.push(id);
       if (pinned) locked.push(i);
+      if (materials) materials[i] = material;
       slots ||= row[11]>0;
       protect[i++]=+(pinned||row[11]>0);
     }
     const rowBytes=json({ids,locked}), rowIndex='rows-'+Pack.shortHash(rowBytes)+'.json';
     newContent.push({file:rowIndex,bytes:rowBytes,kind:'rowIndex'});
     const cell={id,layer:descriptor.layer,cell:descriptor.cell};
-    const {bounds,levels}=api.buildGaussianCellLevels(data,protect,{...packing,lossless:packing.encoding==='irc1',name:id,footprints:slots});
+    const {bounds,levels,lodMaterials}=api.buildGaussianCellLevels(data,protect,
+      {...packing,lossless:packing.encoding==='irc1',name:id,footprints:slots,materials});
     const old=new Map(descriptor.levels?.map(level=>[level.id,level]));
     const native=levels.map(({data,payload,...level})=>{
       const bytes=payload??Pack.rawPayload(data), file=Pack.levelName(id,level.id,bytes,level.file);
@@ -285,7 +292,7 @@ function edit(api, kit, manifest, directory, patch) {
     const styles=new Set();
     if (slots) for (let at=11;at<data.length;at+=stride) if(data[at]) styles.add(data[at]);
     const footprintRevision=slots?Pack.shortHash(JSON.stringify([...styles].sort((a,b)=>a-b).map(n=>[n,manifest.footprints[n-1]]))):null;
-    output.set(id,{...cell,bounds,rowIndex,levels:native,...(slots&&{footprints:true,footprintRevision})});
+    output.set(id,{...cell,bounds,rowIndex,levels:native,...(slots&&{footprints:true,footprintRevision}),...(lodMaterials&&{lodMaterials})});
     rebuilt.push({id,rows:rows.size,levels:native.map(level=>level.id),status:chunks.has(id)?'rebuilt':'created'});
   }
   const next={...manifest,epoch,chunks:[...output.values()],

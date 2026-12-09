@@ -39,7 +39,7 @@ async function writePack(world, output, { splatFit,...settings }) {
     await writeFile(temporary, bytes);
     await rename(temporary, path.join(output, name));
   }
-  for (const {layer,cell,bounds,levels:source,footprints,locked} of packed.chunks()) {
+  for (const {layer,cell,bounds,levels:source,footprints,locked,lodMaterials} of packed.chunks()) {
     const id=chunkId(layer,cell), old=oldChunks.get(id), levels=[];
     let footprintRevision;
     if (footprints) {
@@ -57,7 +57,8 @@ async function writePack(world, output, { splatFit,...settings }) {
         JSON.stringify(old.bounds)===JSON.stringify(bounds);
       levels.push({id:lod,file,splats,error,encoding,payloadBytes,revision:unchanged ? prior.revision : epoch});
     }
-    manifest.chunks.push({id,layer,cell,bounds,levels,...(footprints&&{footprints,footprintRevision}),...(locked&&{locked})});
+    manifest.chunks.push({id,layer,cell,bounds,levels,...(footprints&&{footprints,footprintRevision}),
+      ...(locked&&{locked}),...(lodMaterials&&{lodMaterials})});
   }
   inspectGaussianChunkManifest(manifest);
   await publish('manifest.json', JSON.stringify(manifest, null, 2) + '\n');
@@ -74,20 +75,20 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
       if (!value || value.startsWith('--') || args.includes(flag)) throw new Error(flag + ' needs one value');
       return value;
     }
-    const fit = option('--splat-fit'), encoding = option('--encoding');
+    const fit = option('--splat-fit'), encoding = option('--encoding'), lod = option('--lod');
     const losslessAt = args.indexOf('--lossless'), lossless = losslessAt !== -1;
     if (lossless) args.splice(losslessAt, 1);
     const splatFit = fit ? JSON.parse(await readFile(fit, 'utf8')) : undefined;
     const [file, out, cell, voxels, size, up] = args;
     if (!file || !out || args.length > 6 || args.some(value => value.startsWith('--')))
-      throw new Error('Usage: node scripts/pack-gaussian-chunks.mjs scan.(ply|spz|gsz) output [cellSize] [voxels] [worldSize] [up] [--splat-fit fit.json] [--encoding raw|irc1|gpu1] [--lossless]');
+      throw new Error('Usage: node scripts/pack-gaussian-chunks.mjs scan.(ply|spz|gsz) output [cellSize] [voxels] [worldSize] [up] [--splat-fit fit.json] [--lod moment|boundary] [--encoding raw|irc1|gpu1] [--lossless]');
     const cloud = await ink.readGaussianSplat(file);
     const world = gaussianSplatWorld(cloud, { size: size === undefined ? undefined : Number(size), up,
       objectId:'gaussian-cloud',colorMode:splatFit ? 'rgb' : 'baked' });
     world.id = path.basename(file).replace(/\W+/g, '-');
     const manifest = await writeGaussianPack(world, out, {
       cellSize: cell === undefined ? undefined : Number(cell),
-      voxelSizes: voxels === undefined ? undefined : voxels.split(',').map(Number), splatFit, encoding, lossless
+      voxelSizes: voxels === undefined ? undefined : voxels.split(',').map(Number), splatFit, encoding, lossless, lod
     });
     console.log(`${manifest.chunks.length} chunks → ${path.join(out, 'manifest.json')}`);
   } catch (error) {
