@@ -3,6 +3,10 @@ import { opacityBoundsTag, opacityBoundsSteps, gaussianOpacityCutoff } from './g
 export const gaussianTileSize = 16;
 const binLanes = 128;
 const batchSize = 32;
+// Keep the depth bins at 16×16 and composite each 8×16 half independently.
+// Each half can stop when its pixels are opaque, and both halves reuse the bin.
+const rasterWidth = gaussianTileSize / 2;
+const rasterHeight = gaussianTileSize;
 
 const common = /* wgsl */ `
 struct Settings {
@@ -124,11 +128,13 @@ fn nextRank(start: u32, cursor: ptr<function, Cursor>) -> u32 {
   return (*cursor).fineWord * 32u + bit;
 }
 
-@compute @workgroup_size(${gaussianTileSize}, ${gaussianTileSize})
+@compute @workgroup_size(${rasterWidth}, ${rasterHeight})
 fn main(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup_id) tile: vec3u,
     @builtin(local_invocation_index) lane: u32) {
   let size = settings.size;
-  let start = (tile.y * settings.grid.x + tile.x) * settings.stride;
+  let origin = tile.xy * vec2u(${rasterWidth}u, ${rasterHeight}u);
+  let parent = origin / ${gaussianTileSize}u;
+  let start = (parent.y * settings.grid.x + parent.x) * settings.stride;
   let inside = all(id.xy < size);
   let pixel = vec2f(id.xy) + .5 - vec2f(size) * .5;
   var unfinished = inside;
@@ -136,7 +142,7 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup_id) tile: v
   var rgb = vec3f(0);
   var cursor: Cursor;
   if (lane == 0u) {
-    let owned = min(vec2u(${gaussianTileSize}u), size - tile.xy * ${gaussianTileSize}u);
+    let owned = min(vec2u(${rasterWidth}u, ${rasterHeight}u), size - origin);
     atomicStore(&remaining, owned.x * owned.y);
   }
   workgroupBarrier();
@@ -217,7 +223,7 @@ export function createGaussianTiles(device, resolve, group) {
       const middleWords = Math.ceil(fineWords / 32), topWords = Math.ceil(middleWords / 32);
       const stride = fineWords + middleWords + topWords;
       const bytes = Math.ceil(cols * rows * stride / 4) * 16;
-      if (cols > gridLimit || rows > gridLimit || bytes > maskLimit) return null;
+      if (Math.ceil(width / rasterWidth) > gridLimit || Math.ceil(height / rasterHeight) > gridLimit || bytes > maskLimit) return null;
       release();
       const masks = device.createBuffer({ label: 'Gaussian tile depth masks', size: bytes, usage: usage.STORAGE });
       let color;
@@ -257,7 +263,7 @@ export function createGaussianTiles(device, resolve, group) {
       const pass = encoder.beginComputePass({ label: 'Composite Gaussian tiles', ...startTime });
       pass.setPipeline(raster);
       pass.setBindGroup(0, tile.raster);
-      pass.dispatchWorkgroups(tile.cols, tile.rows);
+      pass.dispatchWorkgroups(Math.ceil(tile.width / rasterWidth), Math.ceil(tile.height / rasterHeight));
       pass.end();
       const finish = encoder.beginRenderPass({ label: 'Resolve Gaussian tile color',
         colorAttachments: [{ view: output, loadOp: 'clear', storeOp: 'store' }], ...endTime });
