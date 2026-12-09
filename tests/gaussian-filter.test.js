@@ -41,6 +41,7 @@ test('the native pixel-grid filter preserves the mass of subpixel Gaussians acro
 
 test('pixel-area integration preserves rotated thin edges across subpixel phases', () => {
   assert.throws(() => prepare({ footprint:'pixel-area',projection:'ray' }), /affine/);
+  assert.throws(() => prepare({ footprint:'pixel-area',projection:'auto' }), /affine/);
   const major=1.7, minor=.084, angle=Math.PI/5, c=Math.cos(angle), s=Math.sin(angle);
   const xx=(major*c)**2+(minor*s)**2, yy=(major*s)**2+(minor*c)**2, xy=(major*major-minor*minor)*s*c;
   const settings=areaSettings(xx,xy,yy);
@@ -77,6 +78,8 @@ test('the close oblique footprint matches independent principal-axis ray evaluat
   ];
   const scene = world(center,cov,dist), affine = draw(scene);
   const exact = draw(scene,{gaussianFilter:{projection:'ray',variance:0}});
+  const automatic = draw(scene,{gaussianFilter:{projection:'auto',variance:0}});
+  assert.deepEqual(automatic.rgb,exact.rgb);
   const whiten = ([x,y,z]) => [(sx*x+sz*z)/major,y/vertical,(-sz*x+sx*z)/minor];
   const P = whiten([center[0],center[1],dist]);
   const dot = (a,b) => a.reduce((sum,n,i)=>sum+n*b[i],0);
@@ -114,15 +117,18 @@ test('WebGL renders the compensated ray footprint on its native grid', {
       const affine=surface.sample(pixel);
       surface.draw(w,{gaussianFilter:{footprint:'compensated',projection:'ray',variance:.3}});
       const ray=surface.sample(pixel);
+      surface.draw(w,{gaussianFilter:{footprint:'compensated',projection:'auto',variance:.3}});
+      const automatic=surface.sample(pixel);
       w.data.set([.19,0,0,.55,.000144,0,0,0xffffff,.000144,0,.000144]);
       const dots=render(95,71,{raw:true,dither:0,reflection:false,dist:11.5});
       try {
         dots.draw(w,{gaussianFilter:{footprint:'pixel-area'}});
-        return {affine,ray, area:dots.sample({center:[49,35],next:[50,35]})};
+        return {affine,ray,automatic, area:dots.sample({center:[49,35],next:[50,35]})};
       } finally { dots.close(); }
     } finally { surface.close(); }
   });
   assert(result.ray.left[0]>result.affine.left[0]+6, JSON.stringify(result));
   assert(result.ray.center[0]>70, JSON.stringify(result));
+  assert.deepEqual(result.automatic,result.ray);
   assert(result.area.center[0]>5 && result.area.next[0]===0, JSON.stringify(result.area));
 });
