@@ -24,8 +24,9 @@ test('WebGPU keeps a multi-tile Gaussian order deterministic after offscreen cul
   import { encodePackedGaussianChunk } from ${JSON.stringify(packedURL)};
   const checkMerge = ${checkMerge.toString()};
   const checkRadixOrder = ${checkRadixOrder.toString()};
+  const checkOpacityBounds = ${checkOpacityBounds.toString()};
   window.run = (${fixture.toString()})({ createGaussianSplatRenderer, createGaussianContourResolve, decodeGaussianPly,
-    gaussianSplatWorld, checkMerge, checkRadixOrder, mergeDepthShader, mergeTile, encodePackedGaussianChunk });
+    gaussianSplatWorld, checkMerge, checkRadixOrder, checkOpacityBounds, mergeDepthShader, mergeTile, encodePackedGaussianChunk });
   </script>`);
   const chrome = spawn(process.env.INK_TEST_WEBGPU, ['--headless', '--no-first-run', '--disable-background-networking',
     '--allow-file-access-from-files', '--enable-unsafe-webgpu', '--remote-debugging-port=0',
@@ -63,7 +64,7 @@ test('WebGPU keeps a multi-tile Gaussian order deterministic after offscreen cul
   assert.equal(response.error, undefined, JSON.stringify(response.error));
   assert.equal(response.result.exceptionDetails, undefined, JSON.stringify(response.result.exceptionDetails));
   const { first, empty, rasterOnly, edge, small, repeated, alternate, split, filtered, exact, projected, local, trimmed, resident,
-    contours, merge, radix, packed, validation } = response.result.result.value;
+    contours, merge, radix, opacityBounds, packed, validation } = response.result.result.value;
   assert.equal(validation, null);
   assert.equal(first.profile.visible, 692);
   assert.equal(first.profile.sortCapacity, 1024);
@@ -98,6 +99,10 @@ test('WebGPU keeps a multi-tile Gaussian order deterministic after offscreen cul
   assert.equal(split.profile.visible, first.profile.visible);
   assert.equal(packed.profile.visible, split.profile.visible);
   assert.deepEqual(packed.pixel, split.pixel);
+  assert(opacityBounds.faint > 0 && opacityBounds.faint < 1);
+  assert(opacityBounds.threshold > 0 && opacityBounds.threshold < opacityBounds.faint);
+  assert(opacityBounds.compensated > 0 && opacityBounds.compensated < 1);
+  assert.equal(opacityBounds.opaque, 1);
   assert.equal(radix.dense, 39424);
   assert.equal(radix.split, 39423);
   assert.equal(radix.retained, 39422);
@@ -167,7 +172,7 @@ test('WebGPU keeps a multi-tile Gaussian order deterministic after offscreen cul
 });
 
 async function fixture({ createGaussianSplatRenderer, createGaussianContourResolve, decodeGaussianPly, gaussianSplatWorld,
-  checkMerge, checkRadixOrder, mergeDepthShader, mergeTile, encodePackedGaussianChunk }) {
+  checkMerge, checkRadixOrder, checkOpacityBounds, mergeDepthShader, mergeTile, encodePackedGaussianChunk }) {
   const adapter = await navigator.gpu.requestAdapter();
   const requiredFeatures = adapter.features.has('timestamp-query') ? ['timestamp-query'] : [];
   const device = await adapter.requestDevice({ requiredFeatures });
@@ -247,6 +252,7 @@ async function fixture({ createGaussianSplatRenderer, createGaussianContourResol
   transient.dispose();
   merge.checkedKeys = await checkMerge(device, mergeDepthShader, mergeTile);
   const radix = await checkRadixOrder(device, createGaussianSplatRenderer, encodePackedGaussianChunk);
+  const opacityBounds = await checkOpacityBounds(device, createGaussianSplatRenderer, encodePackedGaussianChunk);
   const colors = world([row(0, 2, red), row(0, 2, blue)]).data;
   const active = renderer.uploadChunk(colors, { order: 5, capacity: 512 });
   const other = renderer.uploadChunk(colors.slice(0, 16), { order: 5 });
@@ -420,7 +426,7 @@ fn adaptPoint(point: Point, order: u32) -> Point {
   readback.destroy();
   image.destroy();
   return { first, empty, rasterOnly, edge, small, repeated, alternate, split, filtered, exact, projected, local, trimmed, resident,
-    contours, merge, radix, packed, validation: error ? error.message : null };
+    contours, merge, radix, opacityBounds, packed, validation: error ? error.message : null };
 }
 
 async function checkMerge(device, code, mergeTile) {
@@ -564,5 +570,89 @@ async function checkRadixOrder(device, createRenderer, encodePackedChunk) {
     device.createBuffer = create;
     renderer.dispose();
     target.destroy();
+  }
+}
+
+
+// Check the actual trimmed geometry and sample its full Gaussian at pixel
+// centers. Shrinking the position without scaling UV would darken the splat.
+async function checkOpacityBounds(device, createRenderer, encodePackedChunk) {
+  const format = 'rgba16float', size = 65, rowBytes = 768;
+  const renderer = await createRenderer(device, { format });
+  const target = device.createTexture({ size: [size,size], format,
+    usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
+  const create = device.createBuffer.bind(device);
+  let ellipses;
+  device.createBuffer = options => {
+    if (options.label !== 'Gaussian visible ellipses') return create(options);
+    ellipses = create({ ...options, usage: options.usage | GPUBufferUsage.COPY_SRC });
+    return ellipses;
+  };
+  const texture = create({ size: rowBytes * size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+  const record = create({ size: 32, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+  const world = { bg: [0,0,0], radius: 4, cam: { target: [0,0,0], dist: 4, yaw: 0, pitch: 0 } };
+  const half = bits => {
+    const exponent = bits >>> 10 & 31, fraction = bits & 1023;
+    return exponent ? (1024 + fraction) * 2 ** (exponent - 25) : fraction * 2 ** -24;
+  };
+  async function render(alpha, { compensated = false, packed = false, verify = true } = {}) {
+    const count = packed ? 16 : 1;
+    const data = new Float32Array(count * 16);
+    data.set([0,0,0,alpha,.24,.08,0,255,.47,0,.35]);
+    // Reuse the shape enough for the packed encoder. Only the first row is onscreen.
+    for (let i = 1; i < count; i++) {
+      data.copyWithin(i * 16, 0, 16);
+      data[i * 16] = 100 + i;
+    }
+    const chunk = packed ? renderer.uploadPackedChunk(encodePackedChunk(data), { count }) : renderer.uploadChunk(data);
+    try {
+      const result = await renderer.renderChunks(target, world, [chunk], {
+        profile: true, ortho: true, ...(compensated && { gaussianFilter: { footprint: 'compensated' } })
+      });
+      if (result.visible !== 1) throw new Error('Expected a visible Gaussian at the opacity cutoff');
+      const encoder = device.createCommandEncoder();
+      encoder.copyBufferToBuffer(ellipses, 0, record, 0, record.size);
+      encoder.copyTextureToBuffer({ texture: target }, { buffer: texture, bytesPerRow: rowBytes }, [size,size]);
+      device.queue.submit([encoder.finish()]);
+      await Promise.all([texture.mapAsync(GPUMapMode.READ), record.mapAsync(GPUMapMode.READ)]);
+      const recordBytes = record.getMappedRange();
+      const [cx,cy,ax,ay,bx,by,,opacity] = new Float32Array(recordBytes);
+      const tag = new Uint32Array(recordBytes)[6] >>> 24;
+      const radiusScale = tag & 128 ? (tag & 63) / 64 : 1;
+      const rgba = new Uint16Array(texture.getMappedRange());
+      const minimum = compensated ? 1 / 65536 : .004;
+      if (verify) {
+        for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+          const dx = x + .5 - size / 2 - cx, dy = size / 2 - y - .5 - cy;
+          const u = (dx*ax + dy*ay) / (ax*ax + ay*ay), v = (dx*bx + dy*by) / (bx*bx + by*by);
+          const squared = u*u + v*v, opacityAtPixel = opacity * Math.exp(-4.5*squared);
+          if (Math.abs(opacityAtPixel - minimum) < .00001 || Math.abs(squared - 1) < .00001) continue;
+          const expected = squared > 1 || opacityAtPixel < minimum ? 0 : opacityAtPixel;
+          if (Math.abs(half(rgba[y * rowBytes / 2 + x * 4]) - expected) > .000045)
+            throw new Error('Gaussian opacity differs inside the trimmed quad at ' + x + ',' + y);
+        }
+      }
+      if (half(rgba[32 * rowBytes / 2 + 32 * 4]) < Math.min(.99, opacity) - .00035)
+        throw new Error('The trimmed quad dropped its center sample');
+      return radiusScale;
+    } finally {
+      texture.unmap();
+      record.unmap();
+      chunk.dispose();
+    }
+  }
+  try {
+    return {
+      faint: await render(.018, { packed: true }),
+      threshold: await render(.004),
+      compensated: await render(.00017, { compensated: true }),
+      opaque: await render(.8, { verify: false })
+    };
+  } finally {
+    device.createBuffer = create;
+    target.destroy();
+    texture.destroy();
+    record.destroy();
+    renderer.dispose();
   }
 }
