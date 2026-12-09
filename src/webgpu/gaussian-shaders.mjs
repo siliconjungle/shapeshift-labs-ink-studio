@@ -4,9 +4,9 @@ export const sortTile = 256;
 const lanes = sortTile / 2;
 const shrinkOrdinary = (ray, local, contours) => !ray && !local && !contours;
 // The atlas uses style IDs 1 through 64. Ordinary Gaussians have style zero.
-const opacityBoundsTag = 128;
-const opacityBoundsSteps = 64;
-const gaussianOpacityCutoff = 0.004;
+export const opacityBoundsTag = 128;
+export const opacityBoundsSteps = 64;
+export const gaussianOpacityCutoff = 0.004;
 const compensatedOpacityCutoff = 1 / 65536;
 
 const camera = (ray, local, contours, art) => /* wgsl */ `

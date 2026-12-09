@@ -2,6 +2,7 @@ import { gaussianFilter } from '../webgl/gaussian-filter.mjs';
 import { createSelectiveDraw, transparencySettings } from './selective-transparency.mjs';
 import { makeCamera } from '../webgl/view.mjs';
 import { createRadixSorter, radixInputMinimum, radixVisibleMinimum } from './gaussian-radix.mjs';
+import { createGaussianTiles, gaussianTileSize } from './gaussian-tiles.mjs';
 import { inspectPackedGaussianChunk } from '../gaussian-packed-chunk.mjs';
 import { sortTile, mergeTile, projectionShader, dispatchShader, sortingShader, mergeDepthShader,
   rasterShader, resolveShader } from './gaussian-shaders.mjs';
@@ -42,6 +43,9 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     throw new TypeError('A WebGPU device is required');
   const usage = GPUBufferUsage;
   const { limits, queue } = device;
+  const canTile = (format === 'rgba8unorm' || format === 'bgra8unorm') && !pointAdapter &&
+    limits.maxComputeInvocationsPerWorkgroup >= gaussianTileSize ** 2 &&
+    limits.maxComputeWorkgroupSizeX >= gaussianTileSize && limits.maxComputeWorkgroupSizeY >= gaussianTileSize;
   const adapterBytes = pointAdapter?.bytes ?? 0;
   const adapterTextures = pointAdapter?.textureViews ?? [];
   if (pointAdapter && (typeof pointAdapter.shader !== 'string' || !Number.isInteger(adapterBytes) ||
@@ -133,7 +137,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     usage.QUERY_RESOLVE | usage.COPY_SRC) : null;
   const uniform = new Float32Array(uniformBytes / wordBytes);
   const uniformWords = new Uint32Array(uniform.buffer);
-  let scene, work, accumulation, disposed = false, cloudUpload = emptyUpload;
+  let scene, work, accumulation, tileRaster, disposed = false, cloudUpload = emptyUpload;
   const chunks = new Map(), atlases = new Map();
   const emptyAtlas=buffer('Empty Gaussian footprint atlas',(64*8+4)*4,usage.STORAGE);
 
@@ -328,6 +332,8 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
       const buffers = sortBuffers(capacity, pool.allocate);
       const next = { ...buffers, stride, ellipseRows, rowsPerAlignment, get bytes() { return pool.bytes + (this.radix?.bytes ?? 0); }, ray, local, contour, ellipses, drawModes,
         destroy() { this.split?.destroy(); this.destroyRadix(); pool.destroy(); } };
+      tileRaster?.dispose();
+      tileRaster = null;
       work?.destroy();
       work = next;
       return next;
@@ -529,6 +535,11 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     }
     const [r,g,b] = frame.background ?? world.bg;
     const background = [r/255,g/255,b/255,1];
+    const tiled = (frame.gaussianRaster ?? world.look?.gaussianRaster) === 'tiles';
+    const tiles = tiled && canTile && input > 0 && !ray && !local && !contour && !setting?.compensated &&
+      atlas === emptyAtlas && background.every(channel => channel >= 0 && channel <= 1) &&
+      (tileRaster ??= createGaussianTiles(device, resolve, group)).prepare(workspace, input, width, height);
+    if (tiles) tileRaster.setBackground(tiles, background);
     if (local && frame.opaqueSurface === target)
       throw new TypeError('Use a separate texture for the opaque transparency surface');
     const selective = local ? selectiveDraw.prepare(width,height,
@@ -553,9 +564,10 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     // A custom point adapter may read textures written by the caller between draws.
     const sameView = workspace.view && uniformWords.every((word, i) => word === workspace.view[i]);
     const projectionReused = !!sameView && sameHandles(workspace.projected, handles);
-    let cameraUpload, staticOrderReused = false;
+    let cameraUpload, staticOrderReused = false, binned = false;
     const encoder = device.createCommandEncoder({ label: 'Draw Gaussian splats' });
     if (!projectionReused) {
+      tileRaster?.invalidate();
       workspace.projected = null;
       const time = performance.now();
       queue.writeBuffer(camera, 0, uniform);
@@ -593,8 +605,10 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
         encodeSort(computeEncoder, workspace, radix, timestamps(frame.profile, 2));
       }
       if (!pointAdapter) {
-        // Caller-owned draw textures can fail validation after projection has been encoded.
+        // Keep reusable projection and tile bins independent of caller-owned draw targets.
+        if (tiles) tileRaster.bin(computeEncoder, tiles, input, timestamps(frame.profile, 4, null));
         queue.submit([computeEncoder.finish()]);
+        if (tiles) binned = tiles.ready = true;
         if (split) split.retained = retained;
         workspace.view ??= new Uint32Array(uniformWords.length);
         workspace.view.set(uniformWords);
@@ -603,7 +617,16 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     }
 
     const output = target.createView({ mipLevelCount: 1 });
-    if (selective) {
+    if (tiles) {
+      if (!tiles.ready) {
+        const binEncoder = device.createCommandEncoder({ label: 'Bin Gaussian screen tiles' });
+        tileRaster.bin(binEncoder, tiles, input, timestamps(frame.profile, 4, null));
+        queue.submit([binEncoder.finish()]);
+        binned = tiles.ready = true;
+      }
+      tileRaster.draw(encoder, tiles, output, binned ? {} : timestamps(frame.profile, 4, null),
+        timestamps(frame.profile, null, 5));
+    } else if (selective) {
       const rasterTimes = frame.profile && query ? {timestampWrites:{querySet:query,beginningOfPassWriteIndex:4}} : {};
       const finishTimes = frame.profile && query ? {timestampWrites:{querySet:query,endOfPassWriteIndex:5}} : {};
       selective.draw(encoder,workspace,camera,atlas,output,rasterTimes,finishTimes);
@@ -672,7 +695,8 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     }
     queue.submit([encoder.finish()]);
     const report = { input, cloudUpload: { ...upload }, cameraUpload: cameraUpload ?? { ...emptyUpload },
-      projectionReused, staticOrderReused, workBytes: workspace.bytes + (workspace.split?.bytes ?? 0),
+      projectionReused, staticOrderReused, workBytes: workspace.bytes + (workspace.split?.bytes ?? 0) + (tileRaster?.bytes ?? 0),
+      ...(tiles && { tiledRaster: true }),
       ...(setting && { gaussianFilter: setting }), ...(local && { transparencyUniformBytes:64 }) };
     return staging ? readProfile(staging, report, selective, timestampCount) : report;
   }
@@ -691,6 +715,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     for (const handle of chunks.keys()) handle.dispose();
     for (const handle of atlases.keys()) handle.dispose();
     emptyAtlas.destroy();
+    tileRaster?.dispose();
     work?.destroy();
     accumulation?.texture.destroy();
     selectiveDraw.dispose();
