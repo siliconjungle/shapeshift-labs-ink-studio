@@ -2815,6 +2815,13 @@ at a maximum 2:1 size ratio. Supply `surfaceDepth(point, info)` to
 request more resolution in authored regions. `lookup` returns a leaf
 and `at` reconstructs a local trilinear scalar estimate.
 
+When meshing, slicing or rendering a CSG field built from Studio's native
+SDF primitives, repeated samples within a brick reuse a smaller expression.
+Distance bounds remove branches that cannot win anywhere in that brick.
+The original operand order resolves ties and keeps surface IDs and cut
+materials consistent. Custom field functions use their original evaluator.
+[Lipschitz Pruning](https://wbrbr.org/publications/LipschitzPruning/)
+
 `geometry.stitchVoxelLevels(tree)` splits shared primal edges where
 finer cells meet them. It joins those edges to the same neighboring dual
 vertices on both levels, producing transition triangles and quads. Mesh

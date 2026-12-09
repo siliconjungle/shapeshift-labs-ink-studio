@@ -29,6 +29,7 @@
       !safe(refine,0,8) || !safe(maxNodes,9,520000) || !safe(maxSamples,1,16000000) ||
       !safe(maxBalance,1,20000000))
       throw new Error('Signed octrees need a bounded field, depth and refinement controls');
+    const readField = P.sceneGraphSupport?.sdfBrickSampler?.(field) ?? field;
     const edge = 1 << maxDepth, spacing = size.map(v=>v/edge), quantum = Math.min(...spacing),
       lattice = 2*edge+1, cache = new Map(),
       work = { nodes:0, samples:0, balance:0, splits:0 },
@@ -37,7 +38,7 @@
     function evaluate(x,y,z) {
       if(work.samples>=maxSamples) throw new Error('Signed octree exceeds its field sample budget');
       work.samples++;
-      const value=field(x,y,z)-iso;
+      const value=readField(x,y,z)-iso;
       if(!Number.isFinite(value)) throw new Error('Signed octree field must be finite');
       return value;
     }
@@ -131,7 +132,7 @@
       return node.values.reduce((sum,v,i)=>sum+v*H.corners[i].reduce((w,side,k)=>w*(side?u[k]:1-u[k]),1),0)+iso;
     }
     return P.data.freeze({bounds,edge,spacing,root,leaves,work,lookup,at,
-      grid:{ find, world, zero:quantum*1e-12, field, iso, normal, refine }});
+      grid:{ find, world, zero:quantum*1e-12, field, iso, normal, refine, ...(readField!==field && {readField}) }});
   }
   G.octree=octree;
 })(KIT);
