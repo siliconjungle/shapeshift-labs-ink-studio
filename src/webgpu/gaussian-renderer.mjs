@@ -526,7 +526,8 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     const filter = frame.gaussianFilter ?? world.look?.gaussianFilter;
     const setting = gaussianFilter.prepare(filter);
     const view = makeCamera(world, frame, contour ? nativeColor.width : width, contour ? nativeColor.height : height);
-    const ray = setting?.ray === true && !view.ortho;
+    const automatic = setting?.automatic === true && !view.ortho;
+    const ray = (setting?.ray === true || automatic) && !view.ortho;
     const local = (frame.splatOrder ?? world.look?.splatOrder) === 'selective';
     if (contour && (ray || local || setting?.compensated || setting?.pixelArea))
       throw new TypeError('Contours use affine projection with center-depth ordering and uncompensated coverage');
@@ -563,7 +564,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     uniform.set(view.view);
     const variance = contour ? filter?.variance ?? pointAdapter?.variance ?? .15 : setting?.pixelArea ? -1 : setting?.variance ?? -1;
     uniform.set([width / 2, height / 2, height / (2 * view.tangent), +view.ortho, view.clipNear, view.clipFar,
-      variance, setting?.pixelArea ? 2 : +(setting?.compensated ?? false)], 16);
+      variance, setting?.pixelArea ? 2 : 4 * Number(automatic) + Number(!!setting?.compensated)], 16);
     if (artCamera) {
       const [near, far] = view.depthRange;
       const art = frame.art ?? [0, near, Math.max(far - near, .00001), 0];

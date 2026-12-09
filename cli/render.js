@@ -2546,7 +2546,13 @@ function renderFrame(world, o, preparedPalettes) {
     if (det <= 0) continue;
     let opacityGain = filteredGaussian?.compensated || filteredGaussian?.pixelArea ?
       GaussianFilter.opacity(projectedA,Bq,projectedC,gaussianVariance) : 1;
-    const rayGaussian = filteredGaussian?.ray && !ortho ? GaussianFilter.perspective([cx,cy,-cz],
+    let useRay = filteredGaussian?.ray;
+    if (filteredGaussian?.automatic && !ortho) {
+      const x = V[2], y = V[6], z = V[10];
+      const axial = x*(c00*x+c01*y+c02*z) + y*(c01*x+c11*y+c12*z) + z*(c02*x+c12*y+c22*z);
+      useRay = GaussianFilter.needsPerspective(-cz,near,axial,A+C,artScale);
+    }
+    const rayGaussian = useRay && !ortho ? GaussianFilter.perspective([cx,cy,-cz],
       GaussianFilter.cameraCovariance([c00,c01,c02,c11,c12,c22],V),focal,near,camera.clipFar,filterVariance) : null;
     if (silhouette && !shaped) {
       const fit = TranslucentSilhouettes.fit(silhouette,A,Bq,C,artScale,silhouetteWeight);

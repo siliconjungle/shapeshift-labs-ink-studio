@@ -533,7 +533,16 @@ ${environment ? '  v_envAxial = -cam.z;' : ''}
   ${gaussianFilter ? `
   if (filtered && u_gaussianFilter.y == 4.0 && v_gaussianX.w > 0.0)
     ext=min(vec2(2048.0),5.0*sqrt(vec2(A,C))+.5*u_materialGridScale);
-  if (filtered && u_gaussianFilter.y >= 2.0 && u_gaussianFilter.y < 4.0 && u_ortho < 0.5) {
+  bool useRay = u_gaussianFilter.y >= 2.0 && u_gaussianFilter.y < 4.0;
+  if (filtered && u_gaussianFilter.y >= 8.0 && u_ortho < 0.5) {
+    vec3 axial = vec3(u_view[0].z,u_view[1].z,u_view[2].z);
+    float excursionSquared = 9.0*max(0.0,dot(axial,cov*axial));
+    float nearest = -cam.z - sqrt(excursionSquared);
+    float gridDepth = u_materialGridScale*nearest;
+    useRay = nearest <= u_near || 9.0*max(0.0,A+C)*excursionSquared >
+      ${gaussianMath.perspectiveErrorSquared}*gridDepth*gridDepth;
+  }
+  if (filtered && useRay && u_ortho < 0.5) {
     vec3 center = vec3(cam.xy,-cam.z);
     mat3 cameraBasis = mat3(u_view);
     cameraBasis[0].z *= -1.0;
@@ -677,7 +686,7 @@ void main(){
 ${ascii ? ascii.fsMain : ''}  float power = -0.5 * (v_conic.x * v_d.x * v_d.x + v_conic.z * v_d.y * v_d.y) - v_conic.y * v_d.x * v_d.y;
   ${gaussianFilter ? `
   bool areaSample = u_gaussianFilter.y == 4.0 && v_gaussianX.w > 0.0;
-  if (v_gaussianX.x>0.0 && u_gaussianFilter.y<4.0) {
+  if (v_gaussianX.x>0.0 && u_gaussianFilter.y!=4.0) {
     vec3 ray=vec3((gl_FragCoord.xy-u_viewport*.5)/u_focal,1.0);
     vec3 v=vec3(dot(v_gaussianX.xyz,ray),dot(v_gaussianY.xyz,ray),dot(v_gaussianZ.xyz,ray));
     vec3 p=vec3(v_gaussianX.w,v_gaussianY.w,v_gaussianZ.w);

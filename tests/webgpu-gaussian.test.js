@@ -63,7 +63,7 @@ test('WebGPU keeps a multi-tile Gaussian order deterministic after offscreen cul
   const response = JSON.parse(event.data);
   assert.equal(response.error, undefined, JSON.stringify(response.error));
   assert.equal(response.result.exceptionDetails, undefined, JSON.stringify(response.result.exceptionDetails));
-  const { first, empty, rasterOnly, edge, small, repeated, alternate, split, filtered, pixelArea, exact, projected, local, trimmed, resident,
+  const { first, empty, rasterOnly, edge, small, repeated, alternate, split, filtered, pixelArea, exact, automatic, projected, local, trimmed, resident,
     contours, merge, radix, opacityBounds, packed, tiles, validation } = response.result.result.value;
   assert.equal(validation, null);
   assert.equal(first.profile.visible, 692);
@@ -157,6 +157,9 @@ test('WebGPU keeps a multi-tile Gaussian order deterministic after offscreen cul
   assert(pixelArea.pixel[0] > filtered.pixel[0], JSON.stringify({ pixelArea, filtered }));
   assert(exact.pixel[0] > projected.pixel[0] + 8, JSON.stringify({ exact, projected }));
   assert.equal(exact.profile.visible, 1);
+  assert.deepEqual(automatic.close.pixel, exact.pixel);
+  assert.deepEqual(automatic.distant.pixel, filtered.pixel);
+  assert.deepEqual(automatic.ortho.pixel, automatic.affineOrtho.pixel);
   assert(local.sorted.pixel[0] > local.center.pixel[0]+15, JSON.stringify(local));
   assert(local.sorted.profile.transparencyReport.sortedPixels > 50);
   assert(local.sorted.profile.transparencyReport.culledFragments > 40);
@@ -320,10 +323,15 @@ async function fixture({ createGaussianSplatRenderer, createGaussianContourResol
   renderer.setWorld(subpixel);
   const filtered = await capture(cameraTarget,false,32,null,{gaussianFilter:{footprint:'compensated'}});
   const pixelArea = await capture(cameraTarget,false,32,null,{gaussianFilter:{footprint:'pixel-area'}});
+  const autoFilter = {footprint:'compensated',projection:'auto'};
+  const automatic = { distant: await capture(cameraTarget,false,32,null,{gaussianFilter:autoFilter}) };
   subpixel.data.set([.8,.2,0,.55,.251,.021,-.387,255,.104,-.044,.699]);
   renderer.setWorld(subpixel);
   const projected = await capture(cameraTarget,false,13,null,{dist:3.25});
   const exact = await capture(cameraTarget,false,13,null,{dist:3.25,gaussianFilter:{footprint:'compensated',projection:'ray'}});
+  automatic.close = await capture(cameraTarget,false,13,null,{dist:3.25,gaussianFilter:autoFilter});
+  automatic.ortho = await capture(cameraTarget,true,32,null,{gaussianFilter:autoFilter});
+  automatic.affineOrtho = await capture(cameraTarget,true,32,null,{gaussianFilter:{footprint:'compensated'}});
   const cold = 255 << 16, warm = 255;
   const sheets = world([row(0,0,red),row(0,0,blue),row(0,0,green)]);
   sheets.data.set([0,0,-.03,.84,.34,0,-.31,warm,.20,0,.34],0);
@@ -452,7 +460,7 @@ fn adaptPoint(point: Point, order: u32) -> Point {
   renderer.dispose();
   readback.destroy();
   image.destroy();
-  return { first, empty, rasterOnly, edge, small, repeated, alternate, split, filtered, pixelArea, exact, projected, local, trimmed, resident,
+  return { first, empty, rasterOnly, edge, small, repeated, alternate, split, filtered, pixelArea, exact, automatic, projected, local, trimmed, resident,
     contours, merge, radix, opacityBounds, packed, tiles, validation: error ? error.message : null };
 }
 

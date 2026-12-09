@@ -2,6 +2,7 @@
 const GaussianFilter = (() => {
   const minimum = 1 / 65536;
   const cutoff = 4.5;
+  const perspectiveErrorSquared = .4 ** 2;
   const dot = (a, b) => a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
 
   function prepare(value) {
@@ -12,13 +13,14 @@ const GaussianFilter = (() => {
     const { footprint = 'legacy', projection = 'affine' } = value;
     const pixelArea = footprint === 'pixel-area';
     const { variance = pixelArea ? 0 : .3 } = value;
-    if (!['legacy', 'compensated', 'pixel-area'].includes(footprint) || !['affine', 'ray'].includes(projection) ||
+    if (!['legacy', 'compensated', 'pixel-area'].includes(footprint) || !['affine', 'ray', 'auto'].includes(projection) ||
         !Number.isFinite(variance) || variance < 0 || variance > 4)
-      throw new RangeError('Gaussian filter needs a legacy, compensated or pixel-area footprint, affine or ray projection, and variance in [0,4]');
+      throw new RangeError('Gaussian filter needs a legacy, compensated or pixel-area footprint, affine, ray or auto projection, and variance in [0,4]');
     const compensated = footprint === 'compensated', ray = projection === 'ray';
-    if (pixelArea && (ray || variance !== 0)) throw new RangeError('Pixel-area filtering integrates the affine footprint without Gaussian blur');
+    const automatic = projection === 'auto';
+    if (pixelArea && (projection !== 'affine' || variance !== 0)) throw new RangeError('Pixel-area filtering integrates the affine footprint without Gaussian blur');
     return pixelArea ? { footprint, projection, variance, compensated, ray, pixelArea } :
-      compensated || ray ? { footprint, projection, variance, compensated, ray } : null;
+      compensated || ray || automatic ? { footprint, projection, variance, compensated, ray, ...(automatic && { automatic }) } : null;
   }
 
   function opacity(xx, xy, yy, variance) {
@@ -69,6 +71,15 @@ const GaussianFilter = (() => {
       return interval(begin,end)*(w0*at(x)+w1*at(mid)+w2*at(z))/(w0+w1+w2);
     };
     return Math.min(1,energy*(section(lo,a)+section(a,b)+section(b,hi)));
+  }
+
+  function needsPerspective(depth, near, axialVariance, screenTrace, grid = 1) {
+    // The affine offset is scaled by depth/(depth + deltaZ). Use the
+    // 3-sigma depth excursion and bound the screen radius by its trace.
+    const excursionSquared = 9 * Math.max(0, axialVariance);
+    const nearest = depth - Math.sqrt(excursionSquared);
+    return nearest <= near || 9 * Math.max(0, screenTrace) * excursionSquared >
+      perspectiveErrorSquared * (grid * nearest) ** 2;
   }
 
   function cameraCovariance(cov, view) {
@@ -181,7 +192,7 @@ float pixelCoverage(vec2 offset, vec4 shape) {
 }
 `;
 
-  return Object.freeze({ prepare, opacity, cameraCovariance, perspective, minimum, cutoff, areaReach, boxVariance, integrateMinor, areaSettings, areaCoverage, glsl, glslArea });
+  return Object.freeze({ prepare, opacity, cameraCovariance, perspective, needsPerspective, perspectiveErrorSquared, minimum, cutoff, areaReach, boxVariance, integrateMinor, areaSettings, areaCoverage, glsl, glslArea });
 })();
 if (typeof module !== 'undefined') module.exports = GaussianFilter;
 else globalThis[Symbol.for('ink-studio.gaussian-filter')] = GaussianFilter;

@@ -1,5 +1,6 @@
 import { captureTransparency } from './selective-transparency.mjs';
 import { pixelAreaShader } from './gaussian-pixel-area.mjs';
+import { gaussianFilter } from '../webgl/gaussian-filter.mjs';
 
 export const sortTile = 256;
 const lanes = sortTile / 2;
@@ -9,6 +10,11 @@ export const opacityBoundsTag = 128;
 export const opacityBoundsSteps = 64;
 export const gaussianOpacityCutoff = 0.004;
 const compensatedOpacityCutoff = 1 / 65536;
+// Ray-marked rows use a reserved style byte. Carry the marker in the
+// flat slot varying so affine fragments never fetch the ray payload.
+const rayTag = 255;
+const raySlotBit = '0x80000000u';
+const raySlotMask = '0x7fffffffu';
 
 const camera = (ray, local, contours, art) => /* wgsl */ `
 struct Camera {
@@ -75,7 +81,7 @@ fn perspectiveEllipse(center: vec3f, cov: mat3x3f, variance: f32, rgb: u32, alph
   let y = vec3f(-b/(a*d),1.0/d,0);
   let z = vec3f((b*e-c0*d)/(a*d*f),-e/(d*f),1.0/f);
   let halfWidth = (hi-lo)*.5;
-  return Ellipse((hi+lo)*.5,vec2f(halfWidth.x,0),vec2f(0,halfWidth.y),rgb,alpha,
+  return Ellipse((hi+lo)*.5,vec2f(halfWidth.x,0),vec2f(0,halfWidth.y),rgb | (${rayTag}u << 24u),alpha,
     vec4f(x,dot(x,center)),vec4f(y,dot(y,center)),vec4f(z,dot(z,center))${local ? ",vec4f(0)" : ""});
 }
 `;
@@ -137,7 +143,7 @@ fn project(point: Point, xyz: vec3f, depth: f32) -> Ellipse {
   if (!(depth >= camera.clip.x && depth <= camera.clip.y)) { return ellipse; }
   let style = select(0u,u32(point.covariance1.w),chunk.identity.y != 0u);
   let pixelArea = camera.clip.w == 2.0 && style == 0u;
-  let compensated = camera.clip.w == 1.0;
+  let compensated = camera.clip.w == 1.0${ray ? ' || camera.clip.w == 5.0' : ''};
   let minimum = select(${gaussianOpacityCutoff}, ${compensatedOpacityCutoff}, compensated || pixelArea);
   if (point.position.w < minimum) { return ellipse; }
   let viewport = camera.viewport.xy;
@@ -172,8 +178,19 @@ fn project(point: Point, xyz: vec3f, depth: f32) -> Ellipse {
   let reach = select(3.0,point.extra.x,style > 0u);
   ${ray ? `
   if (perspective && style == 0u) {
-    let basis = mat3x3f(right,up,-back);
-    return perspectiveEllipse(vec3f(xyz.xy,depth),transpose(basis)*covariance*basis,variance,rgb,alpha);
+    var useRay = camera.clip.w < 4.0;
+    if (!useRay) {
+      // Within the 3-sigma ellipsoid, perspective scales the affine
+      // offset by depth/(depth + deltaZ). Bound the resulting pixel shift.
+      let excursionSquared = 9.0*max(0.0,dot(back,covariance*back));
+      let nearest = depth - sqrt(excursionSquared);
+      useRay = nearest <= camera.clip.x || 9.0*max(0.0,rawXX+rawYY+2.0*variance)*excursionSquared >
+        ${gaussianFilter.perspectiveErrorSquared}*nearest*nearest;
+    }
+    if (useRay) {
+      let basis = mat3x3f(right,up,-back);
+      return perspectiveEllipse(vec3f(xyz.xy,depth),transpose(basis)*covariance*basis,variance,rgb,alpha);
+    }
   }` : ''}
   let xx = rawXX + variance;
   let yy = rawYY + variance;
@@ -475,7 +492,9 @@ fn vertex(@builtin(vertex_index) id: u32, @builtin(instance_index) instance: u32
     style = 0u;
   }
   ` : `
-  let style = (ellipse.rgb >> 24u) ${contours ? '& 127u' : ''};
+  let tag = (ellipse.rgb >> 24u) ${contours ? '& 127u' : ''};
+  ${ray ? `let raySlot = select(slot, slot | ${raySlotBit}, tag == ${rayTag}u);
+  let style = select(tag,0u,tag == ${rayTag}u);` : 'let style = tag;'}
   let quad = uv;
   `}
   let color = unpack4x8unorm(ellipse.rgb);
@@ -521,7 +540,7 @@ fn vertex(@builtin(vertex_index) id: u32, @builtin(instance_index) instance: u32
   let depth = clamp((bitcast<f32>(keys[instance].x) - camera.art.y) / camera.art.z, 0.0, 1.0);
   let contourDepth = select(depth,-1.0,(ellipse.rgb >> 31u) != 0u);
   ` : ''}
-  return Vertex(vec4f(position, 0.0, 1.0), sampleUV, vec4f(color.rgb, ${pixelArea ? 'alpha' : 'ellipse.alpha'})${ray || local ? ",slot" : ""}${local ? ",instance" : ""},style${contours ? ',contourDepth' : ''}${pixelArea ? ',area' : ''});
+  return Vertex(vec4f(position, 0.0, 1.0), sampleUV, vec4f(color.rgb, ${pixelArea ? 'alpha' : 'ellipse.alpha'})${ray ? ",raySlot" : local ? ",slot" : ""}${local ? ",instance" : ""},style${contours ? ',contourDepth' : ''}${pixelArea ? ',area' : ''});
 }
 
 ${contours ? 'struct Fragment { @location(0) color: vec4f, @location(1) depth: vec4f, }' : ''}
@@ -529,14 +548,14 @@ ${contours ? 'struct Fragment { @location(0) color: vec4f, @location(1) depth: v
 fn fragment(input: Vertex) -> ${contours ? 'Fragment' : '@location(0) vec4f'} {
   var power = -4.5 * dot(input.uv,input.uv);
   ${local ? `
-  let sample = ellipses[input.slot];
+  let sample = ellipses[input.slot${ray ? ` & ${raySlotMask}` : ''}];
   let screenOffset = vec2f(input.position.x-camera.viewport.x,camera.viewport.y-input.position.y)-sample.center;
   var localDepth = sample.localDepth.w +
     clamp(dot(screenOffset,sample.localDepth.xy),-sample.localDepth.z,sample.localDepth.z);
   ` : ''}
   ${ray ? `
-  if (camera.viewport.w == 0.0 && input.style == 0u) {
-    let ellipse = ellipses[input.slot];
+  if ((input.slot & ${raySlotBit}) != 0u) {
+    let ellipse = ellipses[input.slot & ${raySlotMask}];
     let pixel = vec2f(input.position.x-camera.viewport.x,camera.viewport.y-input.position.y);
     let ray = vec3f(pixel/camera.viewport.z,1);
     let r = vec3f(dot(ellipse.rayX.xyz,ray),dot(ellipse.rayY.xyz,ray),dot(ellipse.rayZ.xyz,ray));
@@ -547,7 +566,7 @@ fn fragment(input: Vertex) -> ${contours ? 'Fragment' : '@location(0) vec4f'} {
     power = -.5*dot(delta,delta);
   }` : ''}
   let minimum = select(${gaussianOpacityCutoff}, ${compensatedOpacityCutoff},
-    camera.clip.w == 1.0${pixelArea ? ' || input.style == 0u' : ''});
+    camera.clip.w == 1.0${ray ? ' || camera.clip.w == 5.0' : ''}${pixelArea ? ' || input.style == 0u' : ''});
   var coverage: f32;
   if (input.style != 0u) {
     coverage = footprintCoverage(input.style,input.uv);

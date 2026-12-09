@@ -243,7 +243,7 @@ Set `gaussianFilter` on the frame or in `world.look` for headless, WebGL,
 and WebGPU renders. The WebGPU option also works with resident chunks.
 
 ```js
-const gaussianFilter = { footprint: 'compensated', projection: 'ray', variance: 0.3 };
+const gaussianFilter = { footprint: 'compensated', projection: 'auto', variance: 0.3 };
 renderer.render(context.getCurrentTexture(), { gaussianFilter });
 ```
 
@@ -268,9 +268,14 @@ renderer.render(context.getCurrentTexture(), { gaussianFilter });
   close splats from inheriting the shape of a single center Jacobian. The
   existing center-depth draw order still applies. Orthographic shots use
   the affine projection.
-- Set compensated filtering and ray projection independently. The defaults
+- **Automatic projection.** Set `projection: 'auto'` to select per Gaussian
+  as the camera moves. Studio uses ray projection when the three-sigma depth
+  envelope crosses the near plane or the estimated perspective displacement
+  exceeds 0.4 pixels on the render grid. Smaller projected changes use the
+  affine footprint. Orthographic views use affine projection.
+- Set compensated filtering independently of the projection. The defaults
   are `footprint: 'legacy'` and `projection: 'affine'`. Set `variance: 0` with
-  compensated filtering or ray projection for an unblurred footprint. The scene renderers
+  compensated filtering, ray projection, or automatic projection for an unblurred footprint. The scene renderers
   apply the profile to eligible Gaussian dabs. Authored footprint masks,
   analytic curves, and continuous opaque surface coverage keep their
   own rules.
