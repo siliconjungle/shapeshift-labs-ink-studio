@@ -98,9 +98,9 @@ test('WebGPU keeps a multi-tile Gaussian order deterministic after offscreen cul
   assert.equal(split.profile.visible, first.profile.visible);
   assert.equal(packed.profile.visible, split.profile.visible);
   assert.deepEqual(packed.pixel, split.pixel);
-  assert.equal(radix.dense, 20992);
-  assert.equal(radix.split, 20991);
-  assert.equal(radix.retained, 20990);
+  assert.equal(radix.dense, 39424);
+  assert.equal(radix.split, 39423);
+  assert.equal(radix.retained, 39422);
   assert.equal(radix.sparse, 6144);
   assert.equal(radix.empty, 0);
   assert.equal(radix.small, 17);
@@ -504,7 +504,7 @@ async function checkRadixOrder(device, createRenderer, encodePackedChunk) {
     return data;
   }
   const world = { bg: [0,0,0], radius: 4, cam: { target: [0,0,0], dist: 10, yaw: 0, pitch: 0 } };
-  const a = rows(9216), b = rows(9216), c = rows(2048), d = rows(512);
+  const a = rows(18432), b = rows(18432), c = rows(2048), d = rows(512);
   const high = renderer.uploadChunk(a, { order: 0xffffffff });
   const low = renderer.uploadChunk(b, { order: 1 });
   const packed = renderer.uploadPackedChunk(encodePackedChunk(c), { count: c.length / 16, order: 0x80000000 });
@@ -548,7 +548,7 @@ async function checkRadixOrder(device, createRenderer, encodePackedChunk) {
     renderer.updateChunk(moving, d);
     const retained = await check(chunks, true);
     for (const [data, chunk] of [[a,high],[b,low]]) {
-      for (let i = 0; i < data.length; i += 16) if ((i / 16) % 3) data[i + 3] = 0;
+      for (let i = 0; i < data.length; i += 16) if ((i / 16) % 6) data[i + 3] = 0;
       renderer.updateChunk(chunk, data);
     }
     const sparse = await check([high,low]);

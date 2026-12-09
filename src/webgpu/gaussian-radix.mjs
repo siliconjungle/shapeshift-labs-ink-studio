@@ -8,7 +8,7 @@ const words = rows / 32;
 // Seven passes alternate between the sparse source buffer and the draw order.
 const passes = Math.ceil(32 / digitBits);
 const dispatchStride = 3 * 4;
-export const radixInputMinimum = 16384;
+export const radixInputMinimum = 32768;
 export const radixVisibleMinimum = 8192;
 
 const radixShader = /* wgsl */ `
