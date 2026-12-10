@@ -36,6 +36,7 @@
     return [v[0] / l, v[1] / l, v[2] / l];
   };
   const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  const contactBlockSize = 32;
   const validPose = (positions, length) => (Array.isArray(positions) || ArrayBuffer.isView(positions)) &&
     positions.length === length && (Array.isArray(positions) ? Array.from(positions) : positions).every(Number.isFinite);
   const vn = (x, y, z) => {
@@ -105,6 +106,72 @@
       };
       let near = null,
         nearAge = 99;
+      let contactBounds;
+      function extendContactBounds(at, i) {
+        const k = i * 3, radius = Math.abs(RAD[i]);
+        for (let axis = 0; axis < 3; axis++) {
+          contactBounds[at + axis] = Math.min(contactBounds[at + axis], X[k + axis] - radius);
+          contactBounds[at + 3 + axis] = Math.max(contactBounds[at + 3 + axis], X[k + axis] + radius);
+        }
+      }
+      function projectSphere(sp, first, last, boundsAt = -1) {
+        const center = sp.c, radius = sp.r;
+        for (let i = first; i < last; i++) {
+          if (!W[i]) continue;
+          const k = i * 3,
+            dx = X[k] - center[0],
+            dy = X[k + 1] - center[1],
+            dz = X[k + 2] - center[2],
+            r = radius + RAD[i],
+            d2 = dx * dx + dy * dy + dz * dz;
+          if (d2 >= r * r) continue;
+          const d = Math.sqrt(d2) || 1e-6,
+            push = r - d;
+          X[k] += (dx / d) * push;
+          X[k + 1] += (dy / d) * push;
+          X[k + 2] += (dz / d) * push;
+          // Take back part of the slide along the sphere this step.
+          X[k] -= (X[k] - P[k]) * fric * 0.5;
+          X[k + 1] -= (X[k + 1] - P[k + 1]) * fric * 0.5;
+          X[k + 2] -= (X[k + 2] - P[k + 2]) * fric * 0.5;
+          // A contact can move a point into a later sphere's range.
+          if (boundsAt !== -1) extendContactBounds(boundsAt, i);
+        }
+      }
+      function projectSpheres(spheres) {
+        // There must be enough point/sphere pairs to pay for building the bounds.
+        const groupContacts = spheres.length >= 16 && n >= 2 * contactBlockSize;
+        if (!groupContacts) {
+          for (const sp of spheres) projectSphere(sp, 0, n);
+          return;
+        }
+        const blocks = Math.ceil(n / contactBlockSize);
+        if (!contactBounds || contactBounds.length < blocks * 6) contactBounds = new Float64Array(blocks * 6);
+        for (let block = 0; block < blocks; block++) {
+          const at = block * 6, first = block * contactBlockSize;
+          const last = Math.min(n, first + contactBlockSize);
+          contactBounds.fill(Infinity, at, at + 3);
+          contactBounds.fill(-Infinity, at + 3, at + 6);
+          for (let i = first; i < last; i++) {
+            if (W[i]) extendContactBounds(at, i);
+          }
+        }
+        // Keep the solver's collider order and its point order within each collider.
+        for (const sp of spheres) {
+          const center = sp.c, radius = Math.abs(sp.r);
+          const xmin = center[0] - radius, xmax = center[0] + radius;
+          const ymin = center[1] - radius, ymax = center[1] + radius;
+          const zmin = center[2] - radius, zmax = center[2] + radius;
+          for (let block = 0; block < blocks; block++) {
+            const at = block * 6;
+            if (xmax < contactBounds[at] || xmin > contactBounds[at + 3] ||
+                ymax < contactBounds[at + 1] || ymin > contactBounds[at + 4] ||
+                zmax < contactBounds[at + 2] || zmin > contactBounds[at + 5]) continue;
+            const first = block * contactBlockSize;
+            projectSphere(sp, first, Math.min(n, first + contactBlockSize), at);
+          }
+        }
+      }
       const sim = {
         o,
         spheres: o.spheres || [],
@@ -337,26 +404,7 @@
               X[i + 2] -= dz * k;
             }
             // collisions: moving spheres, then the field
-            for (const sp of sim.spheres)
-              for (let i = 0; i < n; i++) {
-                if (!W[i]) continue;
-                const k = i * 3,
-                  dx = X[k] - sp.c[0],
-                  dy = X[k + 1] - sp.c[1],
-                  dz = X[k + 2] - sp.c[2],
-                  r = sp.r + RAD[i],
-                  d2 = dx * dx + dy * dy + dz * dz;
-                if (d2 >= r * r) continue;
-                const d = Math.sqrt(d2) || 1e-6,
-                  push = r - d;
-                X[k] += (dx / d) * push;
-                X[k + 1] += (dy / d) * push;
-                X[k + 2] += (dz / d) * push;
-                // friction: what it slid along the sphere this step is partly taken back
-                X[k] -= (X[k] - P[k]) * fric * 0.5;
-                X[k + 1] -= (X[k + 1] - P[k + 1]) * fric * 0.5;
-                X[k + 2] -= (X[k + 2] - P[k + 2]) * fric * 0.5;
-              }
+            projectSpheres(sim.spheres);
             if (o.sdf && near && s % 2 === 1)
               for (const i of near) {
                 const k = i * 3,
