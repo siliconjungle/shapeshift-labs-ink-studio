@@ -1,0 +1,212 @@
+/* Exact ray intersections with the trilinear surface of a sampled SDF. */
+(function (K) {
+  const G = K.procedural.geometry;
+  const traces = new WeakMap();
+  const finiteXYZ = p => Array.isArray(p) && p.length === 3 && Array.from(p).every(Number.isFinite);
+  const clamp = (n, low, high) => Math.max(low, Math.min(high, n));
+
+  function earliestRoot(a, b, c, d) {
+    const tolerance = 32 * Number.EPSILON * Math.max(Math.abs(a), Math.abs(b), Math.abs(c), Math.abs(d));
+    const value = t => ((d*t+c)*t+b)*t+a;
+    let first = Infinity, second = Infinity;
+    // Split the cubic into monotone pieces so a thin or tangent interval
+    // can still hit when its two end points have the same sign.
+    if (Math.abs(d) <= tolerance) {
+      if (Math.abs(c) > tolerance) first = -b/(2*c);
+    } else {
+      const discriminant = c*c-3*d*b;
+      if (discriminant >= 0) {
+        const q = -c-(c < 0 ? -1 : 1)*Math.sqrt(discriminant);
+        const x = q/(3*d), y = q ? b/q : x;
+        first = Math.min(x,y);
+        second = Math.max(x,y);
+      }
+    }
+    let lower = 0, lowValue = a;
+    for (let i = 0; i < 3; i++) {
+      const upper = i === 0 ? first : i === 1 ? second : 1;
+      if (upper <= lower || upper > 1) continue;
+      const highValue = value(upper);
+      if (Math.abs(lowValue) <= tolerance) return lower;
+      if ((lowValue < 0) !== (highValue < 0)) {
+        let l = lower, r = upper;
+        for (let j = 0; j < 32; j++) {
+          const middle = (l+r)/2;
+          if ((value(middle) < 0) === (lowValue < 0)) l = middle;
+          else r = middle;
+        }
+        return (l+r)/2;
+      }
+      if (Math.abs(highValue) <= tolerance) return upper;
+      lower = upper;
+      lowValue = highValue;
+    }
+    return Infinity;
+  }
+
+  function cellRay(values, at, x, y, z, u, v, w) {
+    const a = values[at], b = values[at+1], c = values[at+2], d = values[at+3];
+    const e = values[at+4], f = values[at+5], g = values[at+6], h = values[at+7];
+    return earliestRoot(a+b*x+c*y+d*z+e*x*y+f*x*z+g*y*z+h*x*y*z,
+      b*u+c*v+d*w+e*(x*v+y*u)+f*(x*w+z*u)+g*(y*w+z*v)+h*(u*y*z+v*x*z+w*x*y),
+      e*u*v+f*u*w+g*v*w+h*(u*v*z+u*w*y+v*w*x), h*u*v*w);
+  }
+
+  function sampledSDF({ origin, spacing, shape, values } = {}) {
+    const step = typeof spacing === 'number' ? [spacing, spacing, spacing] : spacing;
+    if (!finiteXYZ(origin) || !finiteXYZ(step) || step.some(n=>n<1e-6) || !finiteXYZ(shape) ||
+        shape.some(n=>!Number.isSafeInteger(n)||n<2||n>513) ||
+        shape.reduce((a,b)=>a*b,1)>2000000 || values?.length !== shape.reduce((a,b)=>a*b,1))
+      throw new TypeError('Sampled SDF needs bounded XYZ axes and one distance per lattice point');
+    const data = Float64Array.from(values);
+    if (!data.every(value=>Number.isFinite(Math.fround(value))))
+      throw new RangeError('Sampled SDF distances must fit the finite float32 range');
+    const lo = origin.slice(), [sx,sy,sz] = step, [nx,ny,nz] = shape.map(n=>n-1);
+    const pitch = nx+1, plane = pitch*(ny+1);
+    const hi = lo.map((n,i)=>n+(shape[i]-1)*step[i]);
+    if (hi.some((n,i)=>!Number.isFinite(n)||n<=lo[i]))
+      throw new RangeError('Sampled SDF extent is not representable');
+    const bounds = Object.freeze({min:Object.freeze(lo), max:Object.freeze(hi)});
+    const base = (x,y,z) => x+y*pitch+z*plane;
+    const mix = (a,b,t) => a+(b-a)*t;
+    function sample(x,y,z) {
+      const px = clamp((x-lo[0])/sx,0,nx), py = clamp((y-lo[1])/sy,0,ny), pz = clamp((z-lo[2])/sz,0,nz);
+      const i = Math.min(Math.floor(px),nx-1), j = Math.min(Math.floor(py),ny-1), k = Math.min(Math.floor(pz),nz-1);
+      const u = px-i, v = py-j, w = pz-k, p = base(i,j,k);
+      return mix(mix(mix(data[p],data[p+1],u),mix(data[p+pitch],data[p+pitch+1],u),v),
+        mix(mix(data[p+plane],data[p+plane+1],u),mix(data[p+plane+pitch],data[p+plane+pitch+1],u),v),w);
+    }
+    function differences(x,y,z,epsilon) {
+      const u=(x-lo[0])/sx,v=(y-lo[1])/sy,w=(z-lo[2])/sz;
+      const i=Math.floor(u),j=Math.floor(v),k=Math.floor(w);
+      const a=u-i,b=v-j,c=w-k;
+      if (i<0 || i>=nx || j<0 || j>=ny || k<0 || k>=nz ||
+          Math.min(a,1-a)*sx<=epsilon || Math.min(b,1-b)*sy<=epsilon || Math.min(c,1-c)*sz<=epsilon)
+        return [sample(x+epsilon,y,z)-sample(x-epsilon,y,z),
+          sample(x,y+epsilon,z)-sample(x,y-epsilon,z), sample(x,y,z+epsilon)-sample(x,y,z-epsilon)];
+      const p=base(i,j,k), s=data[p], tx=data[p+1], ty=data[p+pitch], tz=data[p+plane];
+      const xy=data[p+pitch+1], xz=data[p+plane+1], yz=data[p+plane+pitch], xyz=data[p+plane+pitch+1];
+      // Within a single cell, trilinear interpolation is linear along
+      // each axis, so its centered finite difference is exact.
+      return [mix(mix(tx-s,xy-ty,b),mix(xz-tz,xyz-yz,b),c)*(2*epsilon/sx),
+        mix(mix(ty-s,xy-tx,a),mix(yz-tz,xyz-xz,a),c)*(2*epsilon/sy),
+        mix(mix(tz-s,xz-tx,a),mix(yz-ty,xyz-xy,a),b)*(2*epsilon/sz)];
+    }
+
+    const bx = Math.ceil(nx/4), by = Math.ceil(ny/4);
+    let index;
+    function prepare() {
+      const locations = new Uint32Array(nx*ny*nz);
+      const bricks = new Uint8Array(bx*by*Math.ceil(nz/4));
+      let count = 0;
+      for (let z=0,i=0;z<nz;z++) for (let y=0;y<ny;y++) for (let x=0;x<nx;x++,i++) {
+        const p = base(x,y,z);
+        const a = data[p], b = data[p+1], c = data[p+pitch], d = data[p+plane];
+        const e = data[p+pitch+1], f = data[p+plane+1], g = data[p+plane+pitch], h = data[p+plane+pitch+1];
+        if (Math.min(a,b,c,d,e,f,g,h)>0 || Math.max(a,b,c,d,e,f,g,h)<0) continue;
+        bricks[(x>>2)+bx*((y>>2)+by*(z>>2))] = 1;
+        locations[i] = ++count;
+      }
+      const coefficients = new Float64Array(count*8);
+      for (let z=0,i=0;z<nz;z++) for (let y=0;y<ny;y++) for (let x=0;x<nx;x++,i++) {
+        if (!locations[i]) continue;
+        const p = base(x,y,z);
+        const a = data[p], dx = data[p+1]-a, dy = data[p+pitch]-a, dz = data[p+plane]-a;
+        const xy = data[p+pitch+1]-a-dx-dy, xz = data[p+plane+1]-a-dx-dz, yz = data[p+plane+pitch]-a-dy-dz;
+        coefficients.set([a,dx,dy,dz,xy,xz,yz,data[p+plane+pitch+1]-a-dx-dy-dz-xy-xz-yz],(locations[i]-1)*8);
+      }
+      return { locations, bricks, coefficients };
+    }
+
+    function locate(p,n,d) {
+      return clamp(d<0 ? Math.ceil(p)-1 : Math.floor(p),0,n-1);
+    }
+    function tileRanges(view,focal,width,height) {
+      const { bricks } = index ??= prepare();
+      const { view: m, pose: { eye }, ortho } = view;
+      const toRay = K.M.inv([m[0],m[1],m[2],m[4],m[5],m[6],m[8],m[9],m[10]]);
+      const cols = Math.ceil(width/8), rows = Math.ceil(height/8);
+      const near = new Float64Array(cols*rows).fill(Infinity), far = new Float64Array(cols*rows).fill(-Infinity);
+      for (let z=0;z<nz;z+=4) for (let y=0;y<ny;y+=4) for (let x=0;x<nx;x+=4) {
+        if (!bricks[(x>>2)+bx*((y>>2)+by*(z>>2))]) continue;
+        const xx = Math.min(nx,x+4), yy = Math.min(ny,y+4), zz = Math.min(nz,z+4);
+        let left = Infinity, right = -Infinity, top = Infinity, bottom = -Infinity;
+        let low = Infinity, high = -Infinity;
+        for (let corner=0;corner<8;corner++) {
+          const [u,v,w] = K.M.app(toRay,[lo[0]+(corner&1?xx:x)*sx-eye[0],
+            lo[1]+(corner&2?yy:y)*sy-eye[1],lo[2]+(corner&4?zz:z)*sz-eye[2]]);
+          const depth = -w;
+          if (!ortho && depth<=1e-6) return;
+          const scale = focal/(ortho?1:depth), px = width/2+u*scale, py = height/2-v*scale;
+          left = Math.min(left,px); right = Math.max(right,px); top = Math.min(top,py); bottom = Math.max(bottom,py);
+          low = Math.min(low,depth); high = Math.max(high,depth);
+        }
+        const x0 = Math.max(0,Math.floor((left-1)/8)), x1 = Math.min(cols-1,Math.floor((right+1)/8));
+        const y0 = Math.max(0,Math.floor((top-1)/8)), y1 = Math.min(rows-1,Math.floor((bottom+1)/8));
+        const margin = 1e-10*Math.max(1,Math.abs(low),Math.abs(high));
+        for (let j=y0;j<=y1;j++) for (let i=x0;i<=x1;i++) {
+          const at = i+j*cols;
+          near[at] = Math.min(near[at],low-margin);
+          far[at] = Math.max(far[at],high+margin);
+        }
+      }
+      return { cols, near, far };
+    }
+    function trace(origin,direction,start,end) {
+      for (let i=0;i<3;i++) {
+        const axis = direction[i], from = origin[i];
+        if (!axis) {
+          if (from<lo[i] || from>hi[i]) return Infinity;
+          continue;
+        }
+        const a = (lo[i]-from)/axis, b = (hi[i]-from)/axis;
+        start = Math.max(start,Math.min(a,b));
+        end = Math.min(end,Math.max(a,b));
+        if (start>end) return Infinity;
+      }
+      const { locations, bricks, coefficients } = index ??= prepare();
+      const ox = (origin[0]-lo[0])/sx, oy = (origin[1]-lo[1])/sy, oz = (origin[2]-lo[2])/sz;
+      const dx = direction[0]/sx, dy = direction[1]/sy, dz = direction[2]/sz;
+      const rx = 1/dx, ry = 1/dy, rz = 1/dz;
+      const px = Number(dx>0), py = Number(dy>0), pz = Number(dz>0);
+      let t = start;
+      let x = locate(ox+dx*t,nx,dx), y = locate(oy+dy*t,ny,dy), z = locate(oz+dz*t,nz,dz);
+      while (x>=0 && x<nx && y>=0 && y<ny && z>=0 && z<nz) {
+        const skip = !bricks[(x>>2)+bx*((y>>2)+by*(z>>2))];
+        const xx = Math.min(nx,skip ? (x&~3)+4*px : x+px);
+        const yy = Math.min(ny,skip ? (y&~3)+4*py : y+py);
+        const zz = Math.min(nz,skip ? (z&~3)+4*pz : z+pz);
+        const tx = dx ? Number.isFinite(rx) ? (xx-ox)*rx : (xx-ox)/dx : Infinity;
+        const ty = dy ? Number.isFinite(ry) ? (yy-oy)*ry : (yy-oy)/dy : Infinity;
+        const tz = dz ? Number.isFinite(rz) ? (zz-oz)*rz : (zz-oz)/dz : Infinity;
+        const next = Math.min(end, tx, ty, tz);
+        const at = skip ? 0 : locations[x+nx*(y+ny*z)];
+        if (at && next>=t) {
+          const length = next-t;
+          const root = cellRay(coefficients,(at-1)*8,ox+dx*t-x,oy+dy*t-y,oz+dz*t-z,dx*length,dy*length,dz*length);
+          if (Number.isFinite(root)) return t+length*root;
+        }
+        if (next>=end) break;
+        t = Math.max(t,next);
+        // Cross the integer face explicitly. At a corner, advance all
+        // coincident axes so a zero-width cell cannot stall traversal.
+        if (skip || tx===next) x = tx===next ? xx+px-1 : locate(ox+dx*t,nx,dx);
+        if (skip || ty===next) y = ty===next ? yy+py-1 : locate(oy+dy*t,ny,dy);
+        if (skip || tz===next) z = tz===next ? zz+pz-1 : locate(oz+dz*t,nz,dz);
+      }
+      return Infinity;
+    }
+    function raycast({ origin: from, direction, maxDistance = 100 } = {}) {
+      const length = finiteXYZ(direction) ? Math.hypot(...direction) : NaN;
+      if (!finiteXYZ(from) || !(length>0) || !Number.isFinite(length) || !(maxDistance>0) || !Number.isFinite(maxDistance))
+        throw new TypeError('Sampled SDF ray needs finite XYZ, a nonzero direction and a positive distance');
+      const axis = direction.map(n=>n/length), distance = trace(from,axis,0,maxDistance);
+      return Number.isFinite(distance) ? { distance, point: from.map((n,i)=>n+axis[i]*distance) } : null;
+    }
+    const field = Object.freeze({ bounds, sample, raycast });
+    traces.set(field,{trace,differences,tileRanges});
+    return field;
+  }
+  G.sampledSDF = sampledSDF;
+  Object.defineProperty(G,'sampledSDFTrace',{value:source=>traces.get(source)});
+})(KIT);

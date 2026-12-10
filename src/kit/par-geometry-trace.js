@@ -41,11 +41,21 @@
     const normal = new Float32Array(size * 3), position = new Float32Array(size * 3);
     const objectId = new Uint32Array(size), materialId = new Uint32Array(size);
 
-    let queries = 0, hits = 0;
+    const sampled = P.geometry.sampledSDFTrace?.(source);
+    const tiles = bounds === undefined && size >= 1024 ? sampled?.tileRanges(view,focal,width,height) : undefined;
+    let queries = 0, hits = 0, sampledRays = 0;
     function trace(origin, direction, start, end) {
+      if (sampled && bounds === undefined) {
+        sampledRays++;
+        return sampled.trace(origin,direction,start,end);
+      }
       const span = [start, end];
       for (let axis = 0; axis < 3; axis++) if (!SceneOptics.slab(span, origin[axis], direction[axis],
         domain.min[axis] - epsilon, domain.max[axis] + epsilon)) return Infinity;
+      if (sampled) {
+        sampledRays++;
+        return sampled.trace(origin,direction,span[0],span[1]);
+      }
       let distance = span[0];
       for (let step = 0; step < steps && distance <= span[1]; step++) {
         const sd = sample(origin[0] + distance * direction[0], origin[1] + distance * direction[1], origin[2] + distance * direction[2]);
@@ -57,14 +67,21 @@
     }
 
     for (let y = 0, p = 0; y < height; y++) for (let x = 0; x < width; x++, p++) {
+      const tile = tiles ? (x>>3)+(y>>3)*tiles.cols : -1;
+      if (tiles && !Number.isFinite(tiles.near[tile])) {
+        if (!transparent) rgb.set(backdrop, p * 3);
+        continue;
+      }
       const { origin, direction, axial } = rays(x + .5, height - y - .5);
-      const at = trace(origin, direction, view.clipNear / axial, view.clipFar / axial);
+      const near = tiles ? Math.max(view.clipNear,tiles.near[tile]) : view.clipNear;
+      const far = tiles ? Math.min(view.clipFar,tiles.far[tile]) : view.clipFar;
+      const at = near <= far ? trace(origin, direction, near / axial, far / axial) : Infinity;
       if (!Number.isFinite(at)) {
         if (!transparent) rgb.set(backdrop, p * 3);
         continue;
       }
       const point = V.mad(origin, direction, at), [u, v, w] = point;
-      const n = V.norm([sample(u + epsilon, v, w) - sample(u - epsilon, v, w),
+      const n = V.norm(sampled ? sampled.differences(u,v,w,epsilon) : [sample(u + epsilon, v, w) - sample(u - epsilon, v, w),
         sample(u, v + epsilon, w) - sample(u, v - epsilon, w), sample(u, v, w + epsilon) - sample(u, v, w - epsilon)],
       V.mul(direction, -1));
       const originBias = V.mad(point, n, epsilon * 5), sunDot = Math.max(0, V.dot(n, sun.direction));
@@ -101,7 +118,7 @@
     const frame = { w: width, h: height, rgb, ...(alpha && { alpha }), passes: {
       w: width, h: height, coverage, depth, normal, position, objectPosition: position, objectId, materialId, objects, materials
     } };
-    return { value: rasterFrame(frame), frame, report: { width, height, hits, queries,
+    return { value: rasterFrame(frame), frame, report: { width, height, hits, queries, ...(sampled && { sampledRays }),
       projection: view.ortho ? 'orthographic' : 'perspective', camera: P.conversions.fromCameraFrame(view, width, height) } };
   }
 

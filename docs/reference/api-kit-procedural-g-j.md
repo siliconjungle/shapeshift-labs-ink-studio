@@ -405,6 +405,7 @@ Members and callable signatures come from the public entry point. Guide links po
 | `KIT.procedural.geometry.profilePlaneSection` | function | `({outline,span,frame,plane,tolerance=1e-7}={})` | [source](../../src/kit/pbc-profile-plane-section.js) |
 | `KIT.procedural.geometry.recessedProfile` | function | `({ outline, recess, center = [0, 0], span, inset })` | [source](../../src/kit/paw-recessed-profile.js) |
 | `KIT.procedural.geometry.samplePatch` | function | `(spec, emit)` | [source](../../src/kit/p03-surface-sampling.js) |
+| `KIT.procedural.geometry.sampledSDF` | function | `({ origin, spacing, shape, values } = {})` | [source](../../src/kit/p75-sampled-sdf.js) |
 | `KIT.procedural.geometry.simplifyQEM` | function | `(source,{ target, ratio=0.5, groups=source?.groupsByFace, locked=[], preserveBoundary=true, preserveSeams=true, protectedSeams=source?.protectedSeams ?? [], maxError=Infinity, minNormal=0.08, maxPairs=1700000 }={})` | [guide](../mesh-uv.md#reduce-an-authored-mesh), [source](../../src/kit/p78-quadric-preview.js) |
 | `KIT.procedural.geometry.stitchVoxelLevels` | function | `(tree,{ method='dualContour',maxSamples=4400000,maxSegments=3800000 }={})` | [source](../../src/kit/p77-voxel-lod-transitions.js) |
 | `KIT.procedural.geometry.subtractConvexFaces` | function | `(faces,planes,{capTag,budget=256}={})` | [guide](../procedural.md#convex-keepout-subtraction), [source](../../src/kit/pad-convex-subtraction.js) |
