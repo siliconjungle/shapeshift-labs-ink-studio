@@ -22,6 +22,32 @@ test('XPBD resetPose replaces particle state and preserves the original link len
   assert.throws(() => sim.resetPose(Array(6)), /finite XYZ/);
 });
 
+test('XPBD sphere groups retain contacts created by earlier spheres', () => {
+  const start = [.25, 0, 0];
+  const makeSim = (extra, laterContact = true) => {
+    const spheres = [{ c: [0, 0, 0], r: 1 }];
+    if (laterContact) spheres.push({ c: [1.15, 0, 0], r: .25 });
+    for (let i = 0; i < extra; i++) spheres.push({ c: [i, 10, 0], r: .25 });
+    const sim = K.xpbd.sim({ spheres, gravity: [0, 0, 0], damp: 0, substeps: 1 });
+    // Include a pinned point and an active point in the last partial group.
+    for (let i = 0; i < 65; i++) sim.point(start, i === 1 ? 0 : 1, .05);
+    return sim;
+  };
+  const direct = makeSim(0), grouped = makeSim(14), firstContactOnly = makeSim(0, false);
+  for (const sim of [direct, grouped, firstContactOnly]) sim.step(1 / 60, 1 / 60);
+  assert.ok(direct.X[0] < firstContactOnly.X[0]);
+  assert.deepEqual(grouped.motion(), direct.motion());
+  assert.deepEqual(point(grouped.X, 1), start);
+  assert.deepEqual(point(grouped.X, 64), point(direct.X, 0));
+
+  for (const sim of [direct, grouped]) {
+    sim.spheres[0].c[0] = .5;
+    sim.spheres[1].c[0] = 1.7;
+    sim.step(1 / 60, 2 / 60);
+  }
+  assert.deepEqual(grouped.motion(), direct.motion());
+});
+
 test('current-pose capture stays exact and protected regions stay fixed while moving pins follow the rig', () => {
   const B = lib.makeBuilder(2);
   const cape = K.cloth(B, { nu: 3, nv: 3, u: [1, 0, 0], v: [0, -1, 0], dabs: 1 });
