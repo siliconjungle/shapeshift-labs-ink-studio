@@ -176,7 +176,7 @@ Samples the graph clock.
 | Output | `frame` | `renderFrame` | — | {"layout":"Headless frame with width, height and RGB buffer"} |
 | Output | `report` | `record` | — | {"layout":"Plain named object"} |
 
-Guides: [guide](../headless-authoring.md#convert-coordinates-time-and-colour-explicitly), [guide](../headless-authoring.md#signed-fields-and-render-passes), [guide](../sdf-functions.md)
+Guides: [guide](../headless-authoring.md#convert-coordinates-time-and-colour-explicitly), [guide](../headless-authoring.md#signed-fields-and-render-passes), [guide](../sdf-functions.md), [guide](../sdf-functions.md#trace-hard-csg-surfaces)
 
 Get the runnable example with `ink-studio graph describe sdf.render --example > example.json`.
 Run it with `ink-studio graph run example.json`.
