@@ -1,6 +1,7 @@
 /* Headless walk, dive, swim, climb and travel with one character and camera. */
 module.exports = async function canalTraversal(K, makeBuilder, makeSculpt) {
   const W = K.world, P = K.procedural;
+  const brickPool = P.sparseBricks.createPool();
   const controller = W.characters.create({ tuning: {
     height: 0.84, radius: 0.145, stepUp: 0.24, walkSpeed: 2.7, swimSpeed: 2.1,
     jumpSpeed: 3.7, climbHeight: 0.82, climbReach: 0.54
@@ -46,7 +47,7 @@ module.exports = async function canalTraversal(K, makeBuilder, makeSculpt) {
       }
     });
     const dry = compiler.prepare(view);
-    let bricks = P.sparseBricks.create({ base: dry.distance, cell: 0.125, brickSize: 4 });
+    let bricks = brickPool.create({ base: dry.distance, cell: 0.125, brickSize: 4 });
     for (const { at, half, material } of shapes) {
       const bounds = { min: at.map((value, i) => value - half[i] - 0.32),
         max: at.map((value, i) => value + half[i] + 0.32) };
@@ -89,6 +90,7 @@ module.exports = async function canalTraversal(K, makeBuilder, makeSculpt) {
   }
   const canal = await build(canalPal, -1.65, harbor, true);
   const court = await build(courtPal, 0.45, gallery, false);
+  brickPool.clear();
   const session = W.portals.create({ places: [
     { id: 'canal', anchors: { door: canalArch }, prepare: () => ({ ...canal,
       canArrive: actor => controller.fits(canal.queries, actor.position) }) },

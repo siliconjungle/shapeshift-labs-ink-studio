@@ -107,6 +107,36 @@
     }
   }
 
+  function createPool({ maxEntries = 4096 } = {}) {
+    if (!integer(maxEntries) || maxEntries < 1 || maxEntries > 65536)
+      throw new RangeError('A sparse brick pool needs 1–65536 entries');
+    const entries = new Map();
+    function intern(values) {
+      const bits = new Uint32Array(values.buffer, values.byteOffset, values.length);
+      let hash = values.length, uniform = true;
+      const first = bits[0];
+      for (const word of bits) {
+        hash = Math.imul(hash ^ word, 16777619);
+        if (word !== first) uniform = false;
+      }
+      if (uniform) return values[0];
+
+      const cached = entries.get(hash);
+      const existing = cached?.ref.deref();
+      if (cached?.length === bits.length && existing && values.every((value, i) =>
+        Object.is(value, offsetEntry(existing, i)))) return existing;
+
+      const packed = packOffsets(values);
+      if (typeof packed === 'number') return packed;
+      if (!cached && entries.size === maxEntries) entries.delete(entries.keys().next().value);
+      entries.set(hash, { length: bits.length, ref: new WeakRef(packed) });
+      return packed;
+    }
+    return Object.freeze({
+      create(options) { return createField(options, typeof WeakRef === 'function' ? intern : packOffsets); },
+      clear() { entries.clear(); }
+    });
+  }
 
   function smoothMin(a, b, amount) {
     if (amount === 0) return Math.min(a, b);
@@ -114,7 +144,11 @@
     return Math.min(a, b) - h * h * amount / 4;
   }
 
-  function create({ cell = 0.25, brickSize = 8, base = () => 1 } = {}) {
+  function create(options = {}) {
+    return createField(options, packOffsets);
+  }
+
+  function createField({ cell = 0.25, brickSize = 8, base = () => 1 } = {}, storeOffsets) {
     if (!finite(cell) || cell < 1e-6 || !integer(brickSize) || brickSize < 2 || brickSize > 32 ||
         !finite(cell * brickSize) || typeof base !== 'function')
       throw new TypeError('Sparse bricks need a positive cell size, 2–32 samples per axis and a base field');
@@ -262,7 +296,7 @@
         if (touched.size === 0) return result;
         const next = new Map(map);
         for (const [key, brick] of touched) publish(next, key, {
-          offset: brick.changedOffsets ? packOffsets(brick.offset) : brick.offset, material: compress(brick.material), medium: compress(brick.medium)
+          offset: brick.changedOffsets ? storeOffsets(brick.offset) : brick.offset, material: compress(brick.material), medium: compress(brick.medium)
         });
         return snapshot(next);
       }
@@ -367,6 +401,6 @@
     return snapshot(new Map());
   }
 
-  P.sparseBricks = Object.freeze({ create, isSnapshot: value => states.has(value),
+  P.sparseBricks = Object.freeze({ create, createPool, isSnapshot: value => states.has(value),
     sharesBase: (a,b) => states.has(a) && states.get(a).lineage === states.get(b)?.lineage });
 })(KIT);
