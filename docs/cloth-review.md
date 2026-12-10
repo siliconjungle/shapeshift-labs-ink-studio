@@ -76,15 +76,24 @@ Load it into a matching panel and play it through the original cloth splat
 draw path. Playback uses the saved grid poses and interpolation. Hold the
 character at `take.sourceTime` for the same before/after framing.
 
+To export a smaller take, pass `--compact` or call
+`await K.cloth.review.pack(take)`. Load either format with
+`await K.cloth.review.open(payload)` and use the same `sample(time)` or
+timeline playback API. Compact takes store frame-to-frame deltas for free
+points at 0.001 scene-unit steps by default. The first pose, pin tracks,
+protected points, and coordinates outside the quantized range keep their
+original float32 values. Pass `{step}` to choose a different precision.
+
 ## Try it
 
 ```sh
 node cli/ink-studio.js cloth-review examples/cloth-review.js --pose 0.9
 node cli/ink-studio.js cloth-review examples/cloth-review.js --pose 0.9 --bake cape.json
+node cli/ink-studio.js cloth-review examples/cloth-review.js --pose 0.9 --bake cape.compact.json --compact
 ```
 
 For the interactive demo, [build and serve the browser bundle](pose-blocking.md#try-the-browser-example)
 and open `http://localhost:8080/examples/cloth-review.html`. Scrub to the
 source pose, paint the grid, and choose **Preview from current pose**.
 When the preview settles, choose **Bake settled take**. Scrub, replay, or
-download the bake.
+download the original or compact bake.

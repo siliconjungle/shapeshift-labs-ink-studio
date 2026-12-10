@@ -50,6 +50,7 @@
         <button id="bake" type="button" disabled>Bake settled take</button>
         <button id="replay" type="button" disabled>Replay bake</button>
         <button id="download" type="button" disabled>Download bake</button>
+        <button id="download-compact" type="button" disabled>Download compact bake</button>
       </div>
       <input id="scrub" type="range" min="0" max="0" step="0.001" value="0" aria-label="Preview or baked time" disabled>
       <output id="status" aria-live="polite">Loading cape…</output>
@@ -86,7 +87,7 @@
     const colors = { pin: '#ffbf73', free: '#80dfd0', protected: '#f28a9a' };
     const mask = $('mask'), brush = mask.getContext('2d');
     mask.width = nu * 10; mask.height = nv * 10;
-    let elapsed = 0, begin, action, take, pointer, lastFrame = -Infinity;
+    let elapsed = 0, begin, action, take, pointer, exporting = false, lastFrame = -Infinity;
     const seconds = n => n.toFixed(2) + ' s';
     function guide(id, points, regions) {
       const ctx = $(id).getContext('2d');
@@ -117,6 +118,7 @@
       $('scrub').value = elapsed;
       $('bake').disabled = state.phase !== 'settled';
       $('replay').disabled = $('download').disabled = !take;
+      $('download-compact').disabled = !take || exporting;
       $('after-label').textContent = take ? 'After · baked playback' : 'After · preview';
       if (take) status.value = 'Baked ' + state.frames + ' frames · ' + seconds(elapsed) + ' / ' + seconds(take.duration);
       else if (state.phase === 'idle') status.value = 'Choose a source pose and preview';
@@ -177,14 +179,27 @@
       begin = undefined; elapsed = 0; action = 'replay';
       draw();
     };
-    $('download').onclick = () => {
-      const blob = new Blob([JSON.stringify(take)], { type: 'application/json' });
+    function download(payload, filename) {
+      const blob = new Blob([JSON.stringify(payload)], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
-      link.download = 'courier-cape-bake.json';
+      link.download = filename;
       link.click();
       setTimeout(() => URL.revokeObjectURL(url), 2000);
+    }
+    $('download').onclick = () => download(take, 'courier-cape-bake.json');
+    $('download-compact').onclick = async () => {
+      const button = $('download-compact');
+      exporting = button.disabled = true;
+      try {
+        download(await KIT.cloth.review.pack(take), 'courier-cape-compact.json');
+      } catch (error) {
+        status.value = 'Compact export failed · ' + error.message;
+      } finally {
+        exporting = false;
+        button.disabled = !take;
+      }
     };
     $('scrub').oninput = () => {
       action = undefined;
