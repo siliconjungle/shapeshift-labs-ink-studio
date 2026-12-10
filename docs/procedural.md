@@ -1771,6 +1771,13 @@ XYZ lattice. Only edited bricks are stored. Each channel can collapse to a
 constant throughout a brick. `setBrick([i,j,k], {offset, material, medium})`
 sets uniform values and leaves omitted channels alone.
 
+Studio stores offsets on a compact integer grid when their original float32
+values can be reconstructed exactly. Values that fall off the grid keep
+their original float32 bits. For sparse edits, the brick can instead store
+only its nonzero offsets and their occupancy mask. Both formats preserve
+sample values and interpolated distances exactly, including signs at thin
+walls and seams. Material-only edits reuse the stored offsets.
+
 `edit({bounds, sdf, operation, smooth, material, medium, maxSamples})` returns
 a new snapshot. `union` and `subtract` combine the current field with the
 signed brush and store the offset from the base at each edited lattice point.
