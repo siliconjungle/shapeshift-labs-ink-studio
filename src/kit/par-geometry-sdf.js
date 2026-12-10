@@ -4,6 +4,7 @@
   const { integer, range, vector, bounds, pixels, color, sliceAxes, csgIntervals } = P.sceneGraphSupport;
 
   const metadata = new WeakMap();
+  const nativeCombinations = new WeakMap(), geometryAliases = new WeakMap();
   const latticeGrids = new WeakMap(), nativeGrids = new WeakMap();
   const batchSize = 32;
   const emptyTags = Object.freeze({ objectId: '', materialId: '', color: null });
@@ -217,12 +218,14 @@
     const fixed = Object.freeze(apply(emptyTags));
     const withoutReader = read ? () => apply(emptyTags) : () => fixed;
     const tagged = reader => reader ? (x, y, z, time) => apply(reader(x, y, z, time)) : withoutReader;
-    return field((x, y, z, time) => scalar(sample(x, y, z, time)), extent(source), {
+    const taggedField = field((x, y, z, time) => scalar(sample(x, y, z, time)), extent(source), {
       read: tagged(read), work: work + 1, intervals: csgIntervals.definition(source), objects: objectId ? [objectId] : objects, materials: materialId ? [materialId] : materials
     }, compile && ((x, y, z, radius, time, batched) => {
       const plan = compile(x, y, z, radius, time, batched);
       return { ...plan, read: tagged(plan.read) };
     }));
+    if (compile) geometryAliases.set(taggedField, geometryAliases.get(source) ?? source);
+    return taggedField;
   }
 
   function shape(kind, { center = [0, 0, 0], radius = .7, half = [.6, .6, .6], round = 0,
@@ -307,6 +310,24 @@
     return combineFields(sources, operation);
   }
 
+  function nativeOperands(sources, operation) {
+    const subtract = operation === 'subtract', seen = new Set();
+    // A subtraction keeps its body separate from its cutters. Within an
+    // associative fold, the earliest equal geometry owns distances and tags.
+    const operands = subtract ? [sources[0]] : [];
+    for (let i = subtract ? 1 : 0; i < sources.length; i++) {
+      const source = sources[i], nested = nativeCombinations.get(source);
+      const items = !subtract && nested?.operation === operation ? nested.operands : [source];
+      for (const item of items) {
+        const geometry = geometryAliases.get(item) ?? item;
+        if (seen.has(geometry)) continue;
+        seen.add(geometry);
+        operands.push(item);
+      }
+    }
+    return operands;
+  }
+
   function combineFields(sources, operation) {
     const boxes = sources.map(source => extent(source));
     const union = operation === 'union', subtract = operation === 'subtract', fold = union ? Math.min : Math.max;
@@ -326,15 +347,18 @@
     }
     const definitions = sources.map(info), body = subtract ? definitions[0] : undefined;
     const work = definitions.reduce((sum, item) => sum + item.work, 1);
-    const { sample, read } = foldOperands(sources.map(evaluate), definitions, union, body);
+    const native = definitions.every(item => item.compile);
+    const operands = native ? nativeOperands(sources, operation) : sources;
+    const terms = operands.map(info);
+    const { sample, read } = foldOperands(operands.map(evaluate), terms, union, body);
     const children = sources.map(csgIntervals.definition);
     const intervals = children.every(Boolean) && { operation, children, leaves: children.reduce((n, child) => n + child.leaves, 0) };
-    return field(sample, bound, {
+    const combined = field(sample, bound, {
       work, read, intervals,
       objects: (subtract ? definitions.slice(0, 1) : definitions).flatMap(item => item.objects),
       materials: definitions.flatMap(item => item.materials)
-    }, definitions.every(item => item.compile) ? (x, y, z, radius, time, batched) => {
-      const plans = definitions.map((item, i) => {
+    }, native ? (x, y, z, radius, time, batched) => {
+      const plans = terms.map((item, i) => {
         const plan = item.compile(x, y, z, radius, time, batched);
         return subtract && i !== 0 ? { ...plan, negative: true, low: -plan.high, high: -plan.low } : plan;
       });
@@ -349,6 +373,8 @@
       const evaluator = pruned ? foldOperands(selected.map(plan => plan.sample), selected, union, body, true) : { sample, read };
       return { ...evaluator, low, high, pruned, ...(batched && { batch: foldBatch(selected, union) }) };
     } : undefined);
+    if (native) nativeCombinations.set(combined, { operation, operands });
+    return combined;
   }
 
   function foldBatch(plans, union) {
@@ -466,7 +492,10 @@
   function boundSDF(source, domain) {
     if (!P.graphTypes.validator('field')(source)) throw new TypeError('Bounds need a signed field');
     const sample = evaluate(source), { work, compile, ...tags } = info(source);
-    return field((x, y, z, time) => scalar(sample(x, y, z, time)), domain, { ...tags, work: work + 1, intervals: csgIntervals.definition(source) }, compile);
+    const bounded = field((x, y, z, time) => scalar(sample(x, y, z, time)), domain,
+      { ...tags, work: work + 1, intervals: csgIntervals.definition(source) }, compile);
+    if (compile) geometryAliases.set(bounded, geometryAliases.get(source) ?? source);
+    return bounded;
   }
 
   Object.assign(A, { shape, boundSDF, transformSDF, combineSDF: combine, sdfMesh, facetedSDF, sdfSlices: slices,
