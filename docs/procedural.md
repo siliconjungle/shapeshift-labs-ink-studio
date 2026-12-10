@@ -2809,6 +2809,16 @@ times `cell`, which keeps coordinates identical across neighboring tiles.
 `topology: false` skips face construction for splat builds.
 `captureField: true` exposes `fieldSamples()` to copy the signed lattice.
 
+`geometry.sampledSDF({origin, spacing, shape, values})` prepares a sampled
+field for repeated ray queries. Use XYZ lattice point counts in `shape`
+and place `x` fastest in `values`. `spacing` accepts one uniform spacing
+or a separate spacing per axis. The field owns a copy of the distances.
+Pass it directly to `sceneGraph.renderSDF` to traverse the zero-crossing
+cells and intersect their trilinear surfaces. `field.raycast({origin,
+direction, maxDistance})` returns the first hit's point and distance, or
+`null` for a miss. The first ray builds the cell index for the snapshot.
+The lattice supports 2–513 points per axis and up to 2 million total.
+
 `K.sdfgrid(sd, lo, hi, cell).reinitialize({passes: 2})` starts fast
 sweeping from interpolated subcell crossings. It preserves field sign
 and restores distance units after editing or scaling a signed field.
