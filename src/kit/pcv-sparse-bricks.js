@@ -12,6 +12,101 @@
   const compress = channel => channel.every(value => value === channel[0]) ? channel[0] : channel;
   const mix = (a, b, t) => a + (b - a) * t;
   const keyOf = index => index.join('/');
+  // Packed offsets are an internal storage format. Any inexact match on the
+  // fixed-point grid is an escape, so all callers still see the same float32.
+  const escape = 65535;
+  function packOffsets(values) {
+    const first = values[0], count = values.length, originalBytes = values.byteLength;
+    let uniform = true, nonzero = 0, low = Infinity, high = -Infinity;
+    for (const value of values) {
+      if (value !== first) uniform = false;
+      if (Object.is(value, -0)) return compress(values);
+      if (value === 0) continue;
+      nonzero++;
+      if (value < low) low = value;
+      if (value > high) high = value;
+    }
+    if (uniform) return first;
+
+    // Leave room for the packed header and extra typed-array views.
+    const sparseBytes = nonzero * 4 + Math.ceil(count / 32) * 6;
+    const budget = Math.min(originalBytes - 64, sparseBytes - 1);
+    const limit = Math.floor((budget - count * 2) / 6);
+    if (limit >= 0) {
+      const step = low === high ? 1 : 2 ** Math.ceil(Math.log2((high - low) / (escape - 2)));
+      const codes = new Uint16Array(count), exceptions = [], indices = [];
+      for (let i = 0; i < count; i++) {
+        const value = values[i];
+        if (value === 0) continue;
+        const index = Math.round((value - low) / step);
+        if (index < escape - 1 && Math.fround(low + index * step) === value) {
+          codes[i] = index + 1;
+        } else {
+          codes[i] = escape;
+          exceptions.push(value);
+          indices.push(i);
+          if (exceptions.length > limit) break;
+        }
+      }
+      if (exceptions.length <= limit)
+        return { codes, origin: low, step, indices: Uint16Array.from(indices), values: Float32Array.from(exceptions) };
+    }
+    if (sparseBytes <= originalBytes - 64) {
+      const mask = new Uint32Array(Math.ceil(count / 32)), occupied = new Float32Array(nonzero);
+      const prefix = new Uint16Array(mask.length);
+      for (let i = 0, at = 0; i < count; i++) {
+        const word = i >>> 5, bit = i & 31;
+        if (!bit) prefix[word] = at;
+        if (values[i] === 0) continue;
+        mask[word] |= 1 << bit;
+        occupied[at++] = values[i];
+      }
+      return { mask, prefix, values: occupied };
+    }
+    return values;
+  }
+
+  function populationCount(bits) {
+    bits -= (bits >>> 1) & 0x55555555;
+    bits = (bits & 0x33333333) + ((bits >>> 2) & 0x33333333);
+    bits = (bits + (bits >>> 4)) & 0x0f0f0f0f;
+    return (Math.imul(bits, 0x01010101) >>> 24);
+  }
+
+  function offsetEntry(offsets, index) {
+    if (typeof offsets === 'number') return offsets;
+    if (offsets instanceof Float32Array) return offsets[index];
+    if (offsets.mask) {
+      const word = index >>> 5, bit = 1 << (index & 31), occupied = offsets.mask[word];
+      return occupied & bit ? offsets.values[offsets.prefix[word] + populationCount(occupied & (bit - 1))] : 0;
+    }
+    const code = offsets.codes[index];
+    if (!code) return 0;
+    if (code !== escape) return Math.fround(offsets.origin + (code - 1) * offsets.step);
+    const { indices, values } = offsets;
+    let low = 0, high = indices.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (indices[mid] < index) low = mid + 1;
+      else high = mid;
+    }
+    return values[low];
+  }
+
+  function expandOffsets(packed, output) {
+    const { codes, origin, step, mask, values } = packed;
+    let at = 0;
+    if (codes) {
+      for (let i = 0; i < output.length; i++) {
+        const code = codes[i];
+        output[i] = code === 0 ? 0 : code === escape ? values[at++] : origin + (code - 1) * step;
+      }
+    } else {
+      for (let i = 0; i < output.length; i++)
+        output[i] = mask[i >>> 5] & (1 << (i & 31)) ? values[at++] : 0;
+    }
+  }
+
 
   function smoothMin(a, b, amount) {
     if (amount === 0) return Math.min(a, b);
@@ -24,6 +119,12 @@
         !finite(cell * brickSize) || typeof base !== 'function')
       throw new TypeError('Sparse bricks need a positive cell size, 2–32 samples per axis and a base field');
     const length = brickSize ** 3, lineage = {};
+    function readOffsets(value) {
+      if (typeof value === 'number' || value instanceof Float32Array) return value;
+      const output = new Float32Array(length);
+      expandOffsets(value, output);
+      return output;
+    }
     const pointOK = v => finite(v) && Math.abs(v / cell) < 2 ** 40 - brickSize;
     const lattice = value => {
       const q = value / cell, near = Math.round(q);
@@ -37,7 +138,10 @@
       return p === q || (p != null && q != null && typeof p === 'object' && typeof q === 'object' &&
         p.every((value, i) => value === q[i]));
     }
-    const equal = (a,b) => a === b || channels.every(channel => sameChannel(a[channel],b[channel]));
+    const sameOffsets = (a,b) => a === b || typeof a !== 'number' && typeof b !== 'number' &&
+      sameChannel(readOffsets(a),readOffsets(b));
+    const equal = (a,b) => a === b || sameOffsets(a.offset,b.offset) &&
+      sameChannel(a.material,b.material) && sameChannel(a.medium,b.medium);
     function box(index) {
       const first = index.map(v => v * brickSize);
       return { min: first.map(v => (v - 1) * cell), max: first.map(v => (v + brickSize) * cell) };
@@ -49,9 +153,9 @@
         const index = (i - bx * brickSize) + brickSize * (j - by * brickSize + brickSize * (k - bz * brickSize));
         return [bx + '/' + by + '/' + bz, index];
       }
-      function get(i, j, k, channel) {
+      function offsetAt(i, j, k) {
         const [key, index] = location(i, j, k);
-        return entry((map.get(key) ?? empty)[channel], index);
+        return offsetEntry(map.get(key)?.offset ?? 0, index);
       }
       function queries(x, y, z) {
         if (![x, y, z].every(pointOK)) throw new RangeError('Sparse brick queries need bounded finite XYZ coordinates');
@@ -59,11 +163,20 @@
       }
       function distance(x, y, z, fallback = base) {
         const p = queries(x, y, z), value = checked(fallback(x, y, z));
-        if (!affectsColumn(x, z)) return value;
-        const [i, j, k] = p.map(Math.floor), [u, v, w] = [p[0] - i, p[1] - j, p[2] - k];
+        const i = Math.floor(p[0]), j = Math.floor(p[1]), k = Math.floor(p[2]);
+        if (!affectsLatticeColumn(i, k)) return value;
+        const u = p[0] - i, v = p[1] - j, w = p[2] - k;
+        const [key, index] = location(i, j, k);
+        const slice = brickSize * brickSize;
+        const oneBrick = (u === 0 || index % brickSize !== brickSize - 1) &&
+          (v === 0 || Math.floor(index / brickSize) % brickSize !== brickSize - 1) &&
+          (w === 0 || index < length - slice);
+        const offsets = oneBrick ? map.get(key)?.offset ?? 0 : null;
+        const sample = oneBrick ? (x, y, z) => offsetEntry(offsets, index + x + y * brickSize + z * slice)
+          : (x, y, z) => offsetAt(i + x, j + y, k + z);
         const row = (dy, dz) => {
-          const a = get(i, j + dy, k + dz, 'offset');
-          return u === 0 ? a : mix(a, get(i + 1, j + dy, k + dz, 'offset'), u);
+          const a = sample(0, dy, dz);
+          return u === 0 ? a : mix(a, sample(1, dy, dz), u);
         };
         const plane = dz => v === 0 ? row(0, dz) : mix(row(0, dz), row(1, dz), v);
         return checked(value + (w === 0 ? plane(0) : mix(plane(0), plane(1), w)));
@@ -108,16 +221,16 @@
         const counts = high.map((v, p) => v - low[p] + 1);
         if (counts.some(n => n < 1)) return result;
         if (counts.reduce((a, b) => a * b, 1) > maxSamples) throw new RangeError('Sparse brush exceeds its sample budget');
-        const touched = new Map();
+        const touched = new Map(), sculpting = operation !== 'paint';
         for (let k = low[2]; k <= high[2]; k++) for (let j = low[1]; j <= high[1]; j++) for (let i = low[0]; i <= high[0]; i++) {
           const xyz = [i * cell, j * cell, k * cell], influence = weight ? weight(...xyz) : 1;
           if (!finite(influence) || influence < 0 || influence > 1) throw new RangeError('Sparse brush weights must be in [0, 1]');
           if (!influence) continue;
           const brush = sdf ? checked(sdf(...xyz)) : -1;
           const [key, index] = location(i, j, k), previous = map.get(key) ?? empty;
-          const old = entry(previous.offset, index);
+          const old = sculpting ? offsetEntry(previous.offset, index) : 0;
           let offset = old;
-          if (operation !== 'paint') {
+          if (sculpting) {
             const baseline = checked(base(...xyz)), value = baseline + old;
             const edited = operation==='reshape' ? transform(...xyz,value) :
               operation==='union' ? smoothMin(value,brush,smooth) : -smoothMin(-value,brush,smooth);
@@ -130,18 +243,26 @@
           if (!touched.has(key)) {
             const unpack = (channel, Type) => channel != null && typeof channel === 'object' ?
               channel.slice() : new Type(length).fill(channel);
-            touched.set(key, { offset: unpack(previous.offset, Float32Array),
+            touched.set(key, { offset: previous.offset, changedOffsets: false,
               material: unpack(previous.material, Array), medium: unpack(previous.medium, Array) });
           }
           const brick = touched.get(key);
-          brick.offset[index] = offset;
+          if (offset !== old) {
+            if (!brick.changedOffsets) {
+              const previousOffsets = brick.offset;
+              brick.offset = typeof previousOffsets === 'number' ? new Float32Array(length).fill(previousOffsets)
+                : previousOffsets instanceof Float32Array ? previousOffsets.slice() : readOffsets(previousOffsets);
+              brick.changedOffsets = true;
+            }
+            brick.offset[index] = offset;
+          }
           brick.material[index] = m;
           brick.medium[index] = water;
         }
         if (touched.size === 0) return result;
         const next = new Map(map);
         for (const [key, brick] of touched) publish(next, key, {
-          offset: compress(brick.offset), material: compress(brick.material), medium: compress(brick.medium)
+          offset: brick.changedOffsets ? packOffsets(brick.offset) : brick.offset, material: compress(brick.material), medium: compress(brick.medium)
         });
         return snapshot(next);
       }
@@ -156,7 +277,8 @@
         const previousMap = old?.map ?? new Map();
         return freeze([...new Set([...previousMap.keys(), ...map.keys()])].sort().filter(key => {
           const a = previousMap.get(key) ?? empty, b = map.get(key) ?? empty;
-          return channel === undefined ? !equal(a,b) : !sameChannel(a[channel],b[channel]);
+          if (channel === undefined) return !equal(a,b);
+          return channel === 'offset' ? !sameOffsets(a.offset,b.offset) : !sameChannel(a[channel],b[channel]);
         }).map(key => box(at(key))));
       }
       function sampleChangesFrom(previous, {channels: selected=channels} = {}) {
@@ -173,7 +295,9 @@
           if (a===b) continue;
           const origin=key.split('/').map(n=>Number(n)*brickSize);
           for (const name of selected) {
-            const diff=sampleDiff(a[name],b[name],origin);
+            if (a[name] === b[name]) continue;
+            const diff=name === 'offset' ? sampleDiff(readOffsets(a.offset),readOffsets(b.offset),origin)
+              : sampleDiff(a[name],b[name],origin);
             if (diff) resultRows.push(Object.freeze({key,channel:name,...diff}));
           }
         }
@@ -226,8 +350,10 @@
         }
       }
       function affectsColumn(x, z) {
+        return affectsLatticeColumn(Math.floor(lattice(x)), Math.floor(lattice(z)));
+      }
+      function affectsLatticeColumn(i, k) {
         if (columns.size === 0) return false;
-        const i = Math.floor(lattice(x)), k = Math.floor(lattice(z));
         const bx = Math.floor(i / brickSize), bz = Math.floor(k / brickSize);
         const nx = Math.floor((i + 1) / brickSize), nz = Math.floor((k + 1) / brickSize);
         return columns.has(bx + '/' + bz) || columns.has(nx + '/' + bz) ||

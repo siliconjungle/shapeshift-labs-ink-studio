@@ -77,6 +77,36 @@ test('sparse bricks compress uniform channels, interpolate across signed brick a
     /sample budget/);
 });
 
+test('packed offsets preserve fixed-point samples, exact exceptions and sparse edits across a brick seam', () => {
+  const base = sparseBricks.create({ cell: 1, brickSize: 8, base: () => 0 });
+  const exact = 2 ** -67;
+  const offset = (x,y,z) => {
+    if (x < 0) return x === -1 && y === 7 && z === 7 ? -exact : 0;
+    if (x === 0 && y === 7 && z === 7) return exact;
+    return (x + 8*y + 64*z) / 256 - 1;
+  };
+  const sculpted = base.edit({ operation: 'reshape', transform: offset,
+    bounds: { min: [-8,0,0], max: [7,7,7] } });
+  for (let z = 0; z < 8; z++) for (let y = 0; y < 8; y++)
+    for (let x = -8; x < 8; x++) assert.equal(sculpted.distance(x,y,z), offset(x,y,z));
+  assert.equal(sculpted.distance(-.75,7,7), -exact/2);
+  assert.equal(sculpted.distance(-.5,7,7), 0);
+  assert.equal(sculpted.distance(-.25,7,7), exact/2);
+  assert.equal(sculpted.distance(-1,7,7,() => .25), .25-exact);
+
+  const bounds = { min: [-1,7,7], max: [0,7,7] };
+  const painted = sculpted.edit({ bounds, material: 'exposed', medium: 'water' });
+  assert.deepEqual(painted.sampleChangesFrom(sculpted,{channels:['offset']}), []);
+  assert.equal(painted.attributes(-1,7,7).material, 'exposed');
+  assert.equal(sculpted.attributes(-1,7,7).material, null);
+  const reshaped = painted.edit({ bounds, operation: 'reshape', transform: (x,y,z,value) => -value });
+  const changes = reshaped.sampleChangesFrom(painted,{channels:['offset']});
+  assert.deepEqual(changes.map(({key,samples}) => [key,samples]), [['-1/0/0',1],['0/0/0',1]]);
+  assert.equal(reshaped.distance(-.75,7,7), exact/2);
+  assert.equal(painted.distance(-.75,7,7), -exact/2);
+  assert.equal(reshaped.setBrick([-1,0,0], { offset: 0 }).distance(-1,7,7), 0);
+});
+
 test('an XYZ cave brush changes the shared SDF, splats and wet volumes on both sides of a chunk seam', async () => {
   const view = biomeRecipes.create({ fallback: 'rock', recipes: [
     { id: 'rock', materials: { stone: [0x779088] },
