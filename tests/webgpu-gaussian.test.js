@@ -116,6 +116,13 @@ test('WebGPU keeps a multi-tile Gaussian order deterministic after offscreen cul
   assert.equal(tiles.empty.profile.projectionReused, false);
   assert.deepEqual(tiles.restored.pixel, tiles.first.pixel);
   assert.equal(tiles.compensated.profile.tiledRaster, undefined);
+  for (const { reference, tiled, paintedPixels, maxDelta } of tiles.ellipseRows) {
+    assert.equal(reference.visible, 1);
+    assert.equal(tiled.visible, 1);
+    assert.equal(tiled.tiledRaster, true);
+    assert(paintedPixels > 20, 'The reference ellipse must cover visible pixels');
+    assert(maxDelta <= 1, 'Tile bounds dropped visible coverage from a tilted ellipse');
+  }
 
   assert.equal(alternate.profile.visible, 692);
   assert.deepEqual(alternate.pixel, first.pixel);
@@ -226,14 +233,20 @@ async function fixture({ createGaussianSplatRenderer, createGaussianContourResol
   const image = device.createTexture({ size: [size, size], format: renderer.format,
     usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
   const readback = device.createBuffer({ size: rowBytes * size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
-  async function capture(target, ortho = false, x = 32, chunks, patch, y = 32) {
+  async function capture(target, ortho = false, x = 32, chunks, patch, y = 32, fullFrame = false) {
     const frame = { profile: true, ortho, dist: 4, target, background: [10, 20, 30], ...patch };
     const profile = await (chunks ? renderer.renderChunks(image, dense, chunks, frame) : renderer.render(image, frame));
     const encoder = device.createCommandEncoder();
     encoder.copyTextureToBuffer({ texture: image }, { buffer: readback, bytesPerRow: rowBytes }, [size, size]);
     device.queue.submit([encoder.finish()]);
     await readback.mapAsync(GPUMapMode.READ);
-    const pixel = Array.from(new Uint8Array(readback.getMappedRange(), y * rowBytes + x * 4, 4));
+    const bytes = new Uint8Array(readback.getMappedRange());
+    let pixel;
+    if (fullFrame) {
+      pixel = new Uint8Array(size * size * 4);
+      for (let row = 0; row < size; row++)
+        pixel.set(bytes.subarray(row * rowBytes, row * rowBytes + size * 4), row * size * 4);
+    } else pixel = Array.from(bytes.subarray(y * rowBytes + x * 4, y * rowBytes + x * 4 + 4));
     readback.unmap();
     return { profile, pixel };
   }
@@ -273,6 +286,22 @@ async function fixture({ createGaussianSplatRenderer, createGaussianContourResol
   tiles.restored = await capture(cameraTarget, false, 32, null, tileOptions);
   tiles.compensated = await capture(cameraTarget, false, 32, null,
     { ...tileOptions, gaussianFilter: { footprint: 'compensated' } });
+
+  tiles.ellipseRows = [];
+  for (const [angle, x, y, opacity] of [[.7, 0, 0, .88], [-.7, .67, -.54, .9], [.94, -.81, .54, .12], [-.9, -.76, -.41, .025]]) {
+    const cos = Math.cos(angle), sin = Math.sin(angle), wide = 1.44, thin = .0016;
+    const xx = wide*cos*cos + thin*sin*sin, yy = wide*sin*sin + thin*cos*cos, xy = (wide-thin)*cos*sin;
+    const chunk = renderer.uploadChunk(Float32Array.of(x, y, 0, opacity, xx, xy, 0, 0xe2c1f6, yy, 0, .01, 0, 0, 0, 0, 0));
+    const base = await capture(cameraTarget, true, 32, [chunk], {}, 32, true);
+    const candidate = await capture(cameraTarget, true, 32, [chunk], tileOptions, 32, true);
+    let maxDelta = 0, paintedPixels = 0;
+    for (let i = 0; i < base.pixel.length; i += 4) {
+      if (base.pixel[i] > 11) paintedPixels++;
+      for (let c = 0; c < 4; c++) maxDelta = Math.max(maxDelta, Math.abs(base.pixel[i+c] - candidate.pixel[i+c]));
+    }
+    tiles.ellipseRows.push({ reference: base.profile, tiled: candidate.profile, paintedPixels, maxDelta });
+    chunk.dispose();
+  }
 
   const front = renderer.uploadChunk(dense.data.slice(0, 400 * 16), { order: 5 });
   const rear = renderer.uploadChunk(dense.data.slice(400 * 16), { order: 9 });

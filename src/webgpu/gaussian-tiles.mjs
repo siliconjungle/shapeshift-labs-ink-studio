@@ -60,15 +60,48 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     (style & ${opacityBoundsTag}u) != 0u);
   let center = vec2f(ellipse.center.x, -ellipse.center.y) + vec2f(settings.size) * .5;
   let quad = (abs(ellipse.axisX) + abs(ellipse.axisY)) * scale;
-  let extent = min(quad, sqrt(ellipse.axisX * ellipse.axisX + ellipse.axisY * ellipse.axisY)) + .01;
+  let reach = sqrt(ellipse.axisX * ellipse.axisX + ellipse.axisY * ellipse.axisY);
+  let extent = min(quad, reach) + .01;
   let last = vec2f(settings.grid - 1u);
   let lo = vec2u(clamp(floor((center - extent) / ${gaussianTileSize}.0), vec2f(0), last));
   let hi = vec2u(clamp(floor((center + extent) / ${gaussianTileSize}.0), vec2f(0), last));
   let word = id.x / 32u;
   let middle = word / 32u;
   let bit = 1u << (id.x % 32u);
+  // Small bounds are cheaper to bin directly. Use the rectangular bounds
+  // for degenerate or extreme projections, too.
+  let narrowRows = hi.x > lo.x + 1u && hi.y > lo.y && all(reach > vec2f(.0001))
+    && all(reach < vec2f(32768.0));
+  var midSlope: f32;
+  var spread: f32;
+  var extreme: f32;
+  var guard: f32;
+  if (narrowRows) {
+    // The top-down screen Y reverses the sign of the XY term.
+    let cross = -(ellipse.axisX.x * ellipse.axisX.y + ellipse.axisY.x * ellipse.axisY.y);
+    midSlope = cross / reach.y;
+    spread = abs(ellipse.axisX.x * ellipse.axisY.y - ellipse.axisY.x * ellipse.axisX.y) / reach.y;
+    extreme = clamp(midSlope / reach.x, -1.0, 1.0);
+    // Pad the span against rounding in the rasterizer's inverse transform.
+    guard = .025 + .00001 * (reach.x + reach.y + max(abs(center.x),abs(center.y)));
+  }
   for (var y = lo.y; y <= hi.y; y++) {
-    for (var x = lo.x; x <= hi.x; x++) {
+    var firstX = lo.x;
+    var lastX = hi.x;
+    if (narrowRows) {
+      // Extremes in a horizontal strip are either the ellipse extrema,
+      // or the ellipse intersections with the nearest strip edge.
+      let stripEdges = vec2f(f32(y), f32(y + 1u)) * ${gaussianTileSize}.0 - center.y;
+      let strip = clamp((stripEdges + vec2f(-guard, guard)) / reach.y,
+        vec2f(-1.0),vec2f(1.0));
+      let t = clamp(vec2f(-extreme,extreme),vec2f(strip.x),vec2f(strip.y));
+      let dx = midSlope * t + vec2f(-spread,spread) * sqrt(max(vec2f(0), (1.0-t)*(1.0+t)));
+      let tiles = vec2u(clamp(floor((center.x + dx + vec2f(-guard,guard)) / ${gaussianTileSize}.0),
+        vec2f(0),vec2f(last.x)));
+      firstX = max(firstX, tiles.x);
+      lastX = min(lastX, tiles.y);
+    }
+    for (var x = firstX; x <= lastX; x++) {
       let start = (y * settings.grid.x + x) * settings.stride;
       let previous = atomicOr(&masks[start + settings.topWords + settings.middleWords + word], bit);
       if (previous == 0u) {
