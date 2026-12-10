@@ -1,6 +1,7 @@
 /* Authored cloth regions, bounded fixed-step review, and portable pose bakes. */
 (function (K) {
-  const format = 'ink-cloth-bake-v1';
+  const format = 'ink-cloth-bake-v1', compactFormat = 'ink-cloth-delta-v1';
+  const clipFrames = new WeakMap(), keyInterval = 30;
   const roles = Object.freeze(['pin', 'free', 'protected']);
   const budget = 8_000_000;
   const finite = values => {
@@ -28,21 +29,155 @@
     return result;
   }
 
-  function clip(payload) {
-    const { nu, nv, fps, frames, regions, sourceTime = 0 } = payload || {};
-    if (payload?.format !== format || !integer(nu, 2, 96) || !integer(nv, 2, 96) ||
-        !integer(fps, 30, 120) || !Array.isArray(frames) || !frames.length ||
-        frames.length * nu * nv * 3 > budget || !Number.isFinite(sourceTime) || sourceTime < 0)
+  function checkHeader({ nu, nv, fps, regions, sourceTime = 0 }, frameCount) {
+    if (!integer(nu, 2, 96) || !integer(nv, 2, 96) || !integer(fps, 30, 120) ||
+        !integer(frameCount, 1, budget) || frameCount * nu * nv * 3 > budget ||
+        !Number.isFinite(sourceTime) || sourceTime < 0)
       throw new TypeError('Invalid cloth bake or sample budget');
-    const points = nu * nv, names = mask(regions, points);
-    const poses = Array.from(frames, frame => {
-      if (frame?.length !== points * 3 || !finite(frame)) throw new TypeError('Invalid cloth bake frame');
+    return { nu, nv, fps, sourceTime, regions: mask(regions, nu * nv) };
+  }
+
+  function makeClip(header, poses) {
+    const take = Object.freeze({ ...header, duration: (poses.length - 1) / header.fps,
+      sample: time => sample(poses, header.fps, time),
+      toJSON: () => ({ format, ...header, regions: header.regions.slice(), frames: poses.map(pose => Array.from(pose)) })
+    });
+    clipFrames.set(take, poses);
+    return take;
+  }
+
+  function clip(payload) {
+    if (payload?.format !== format || !Array.isArray(payload.frames))
+      throw new TypeError('Invalid cloth bake or sample budget');
+    const header = checkHeader(payload, payload.frames.length), length = header.nu * header.nv * 3;
+    const poses = Array.from(payload.frames, frame => {
+      if (frame?.length !== length || !finite(frame)) throw new TypeError('Invalid cloth bake frame');
       return Float32Array.from(frame);
     });
-    return Object.freeze({ nu, nv, fps, regions: names, sourceTime, duration: (poses.length - 1) / fps,
-      sample: time => sample(poses, fps, time),
-      toJSON: () => ({ format, nu, nv, fps, sourceTime, regions: names.slice(), frames: poses.map(pose => Array.from(pose)) })
+    return makeClip(header, poses);
+  }
+
+  function base64(bytes) {
+    if (typeof Buffer !== 'undefined') return Buffer.from(bytes).toString('base64');
+    const pieces = [];
+    for (let at = 0; at < bytes.length; at += 16384)
+      pieces.push(String.fromCharCode(...bytes.subarray(at, at + 16384)));
+    return btoa(pieces.join(''));
+  }
+
+  async function inflate(data, size) {
+    const packed = typeof Buffer !== 'undefined' ? Buffer.from(data, 'base64') : Uint8Array.from(atob(data), c => c.charCodeAt(0));
+    const reader = new Blob([packed]).stream().pipeThrough(new DecompressionStream('deflate')).getReader();
+    const output = new Uint8Array(size);
+    let offset = 0;
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value.length > size - offset) throw new RangeError('Cloth clip exceeds its declared size');
+        output.set(value, offset);
+        offset += value.length;
+      }
+    } finally {
+      await reader.cancel();
+    }
+    if (offset !== size) throw new RangeError('Cloth clip has the wrong decoded size');
+    return output;
+  }
+
+  // Lane zero is stationary. Two-byte lanes hold signed offsets from the first pose.
+  // Four-byte lanes preserve moving pins, protected points, and out-of-range samples exactly.
+  function lanesFor(poses, regions, step) {
+    const rest = poses[0], lanes = new Uint8Array(rest.length);
+    for (let i = 0; i < rest.length; i++) {
+      const free = regions[Math.floor(i / 3)] === 'free';
+      for (let frame = 1; frame < poses.length; frame++) {
+        const value = poses[frame][i];
+        if (Object.is(value, rest[i])) continue;
+        const q = Math.round((value - rest[i]) / step);
+        if (!free || !integer(q, -32768, 32767) || Math.abs(Math.fround(rest[i] + q * step) - value) > step / 2) {
+          lanes[i] = 4;
+          break;
+        }
+        lanes[i] = 2;
+      }
+    }
+    return lanes;
+  }
+
+  function visitBlocks(lanes, frameCount, visit) {
+    const animated = [];
+    for (let i = 0; i < lanes.length; i++) if (lanes[i]) animated.push(i);
+    const stride = lanes.reduce((a, b) => a + b, 0);
+    let block = lanes.length * 5;
+    for (let key = 1; key < frameCount; key += keyInterval) {
+      const count = Math.min(frameCount - key, keyInterval);
+      for (let f = 0; f < count; f++) {
+        let lane = block + f;
+        for (const i of animated) {
+          visit(key + f, i, lanes[i], lane, count, f === 0);
+          lane += count * lanes[i];
+        }
+      }
+      block += count * stride;
+    }
+  }
+
+  async function pack(input, { step = 0.001 } = {}) {
+    if (!Number.isFinite(step) || step <= 0) throw new TypeError('Cloth quantization step must be positive and finite');
+    const take = clipFrames.has(input) ? input : clip(input), poses = clipFrames.get(take);
+    const { nu, nv, fps, regions, sourceTime } = take, rest = poses[0];
+    const lanes = lanesFor(poses, regions, step), stride = lanes.reduce((a, b) => a + b, 0);
+    const bytes = new Uint8Array(lanes.length * 5 + stride * (poses.length - 1));
+    bytes.set(lanes);
+    const view = new DataView(bytes.buffer), previous = new Int32Array(lanes.length);
+    const words = poses.map(pose => new Uint32Array(pose.buffer, pose.byteOffset, pose.length));
+    for (let i = 0; i < lanes.length; i++) view.setUint32(lanes.length + i * 4, words[0][i], true);
+    visitBlocks(lanes, poses.length, (frame, i, width, at, pitch, key) => {
+      const value = width === 2 ? Math.round((poses[frame][i] - rest[i]) / step) : words[frame][i];
+      const prior = key ? 0 : previous[i];
+      const residual = width === 2 ? value - prior : value ^ prior;
+      for (let b = 0; b < width; b++) bytes[at + b * pitch] = residual >>> (8 * b);
+      previous[i] = value;
     });
+    const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream('deflate'));
+    const data = base64(new Uint8Array(await new Response(stream).arrayBuffer()));
+    return { format: compactFormat, nu, nv, fps, regions: regions.slice(), sourceTime,
+      frameCount: poses.length, step, byteLength: bytes.length, data };
+  }
+
+  async function open(payload) {
+    if (payload?.format !== compactFormat) return clip(payload);
+    const { frameCount, step, byteLength, data } = payload, header = checkHeader(payload, frameCount);
+    const length = header.nu * header.nv * 3, prefix = length * 5;
+    if (!Number.isFinite(step) || step <= 0 || !integer(byteLength, prefix, prefix + (frameCount - 1) * length * 4) ||
+        typeof data !== 'string' || !data.length || data.length % 4 ||
+        data.length > Math.ceil((byteLength * 1.01 + 64) / 3) * 4 || !/^[A-Za-z0-9+/]+={0,2}$/.test(data))
+      throw new TypeError('Invalid compressed cloth clip');
+    const bytes = await inflate(data, byteLength), lanes = bytes.subarray(0, length);
+    if (lanes.some((width, i) => width !== 0 && width !== 4 &&
+          (width !== 2 || header.regions[Math.floor(i / 3)] !== 'free')) ||
+        prefix + lanes.reduce((a, b) => a + b, 0) * (frameCount - 1) !== byteLength)
+      throw new TypeError('Invalid cloth clip lanes');
+    const view = new DataView(bytes.buffer), rest = new Float32Array(length), previous = new Int32Array(length);
+    for (let i = 0; i < length; i++) rest[i] = view.getFloat32(length + i * 4, true);
+    const poses = Array.from({ length: frameCount }, (_, frame) => frame === 0 ? rest : rest.slice());
+    const words = poses.map(pose => new Uint32Array(pose.buffer, pose.byteOffset, pose.length));
+    visitBlocks(lanes, frameCount, (frame, i, width, at, pitch, key) => {
+      let residual = 0;
+      for (let b = 0; b < width; b++) residual |= bytes[at + b * pitch] << (8 * b);
+      const prior = key ? 0 : previous[i];
+      if (width === 2) {
+        const value = (residual + prior) << 16 >> 16;
+        poses[frame][i] = rest[i] + value * step;
+        previous[i] = value;
+      } else {
+        words[frame][i] = residual ^ prior;
+        previous[i] = words[frame][i];
+      }
+    });
+    if (!poses.every(finite)) throw new TypeError('Non-finite decoded cloth pose');
+    return makeClip(header, poses);
   }
 
   function create(panel, { regions, fps = 60, maxSeconds = 8, minimum = 0.6, quietFor = 0.45, speed = 0.04 } = {}) {
@@ -140,5 +275,5 @@
     });
   }
 
-  K.cloth.review = Object.freeze({ create, clip, roles });
+  K.cloth.review = Object.freeze({ create, clip, pack, open, roles });
 })(KIT);

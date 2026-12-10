@@ -104,3 +104,25 @@ test('CLI writes an explicit portable bake from a requested source pose', t => {
   assert.equal(restored.sourceTime, 1.2);
   assert.equal(restored.duration, report.time);
 });
+
+test('compressed clips preserve anchored and wide-range lanes, interpolate, and validate their payload', async () => {
+  const review = K.cloth.review, regions = ['pin', 'protected', 'free', 'free'];
+  const frames = Array.from({ length: 65 }, (_, i) =>
+    [i * 0.1234567, 2, 3, 4, 5, 6, 7 + i * 0.0007, 8, 9, 10 + 100 * i, 11, 12]);
+  const original = review.clip({ format: 'ink-cloth-bake-v1', nu: 2, nv: 2, fps: 60, sourceTime: 1, regions, frames });
+  const encoded = JSON.parse(JSON.stringify(await review.pack(original)));
+  const decoded = await review.open(encoded);
+  assert.equal(decoded.duration, original.duration);
+  assert.equal(decoded.sourceTime, original.sourceTime);
+  assert.deepEqual(decoded.regions, regions);
+  assert.deepEqual(decoded.sample(0), original.sample(0));
+  for (const tick of [1, 29.5, 30, 31, 60.5, 65, 99]) {
+    const expected = original.sample(tick / 60), actual = decoded.sample(tick / 60);
+    for (let i = 0; i < actual.length; i++)
+      if (i === 6) assert.ok(Math.abs(actual[i] - expected[i]) <= 0.000501);
+      else assert.equal(actual[i], expected[i]);
+  }
+  await assert.rejects(review.open({ ...encoded, byteLength: encoded.byteLength - 1 }), /declared size/);
+  await assert.rejects(review.open({ ...encoded, data: 'bad!' }), /compressed cloth clip/);
+  await assert.rejects(review.open({ ...encoded, frameCount: 999999 }), /sample budget/);
+});

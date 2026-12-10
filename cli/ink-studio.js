@@ -2080,7 +2080,7 @@ const CMD = {
         '  timeline <scene> [--at seconds] [--from seconds --to seconds] [--out report.json]  sample tracks and export cues',
         '  authored-contacts <id> [--at seconds] [--out report.json]  inspect contact ranges and socket transfer timing',
         '  motion-fx <id> [--at seconds] [--out report.json]  inspect keyed FX layers and sampled effect output',
-        '  cloth-review <id> [--pose seconds] [--through seconds] [--bake take.json]  preview a cloth pose and optionally bake it',
+        '  cloth-review <id> [--pose seconds] [--through seconds] [--bake take.json] [--compact]  preview a cloth pose and optionally bake it',
         '  wardrobe bake <plan.json> --out take.json [--cache directory]   sew and simulate garment layers for deterministic replay',
         '  wardrobe sample <plan.json> <take.json> [--frame N --out frame.json]   export panels, groom paths and articulated feather meshes',
         '  wardrobe preview <plan.json> <take.json> --out frame.png [--frame N --view view.json]   render a saved wardrobe frame',
@@ -3944,10 +3944,11 @@ const CMD = {
   wardrobe() {
     return require('./wardrobe.js').command(pos,opt,lib());
   },
-  'cloth-review'() {
+  async 'cloth-review'() {
     const world = build(pos[0]), review = world.clothReview, demo = world.clothDemo;
     if (!review?.bake || !demo?.start) die('cloth-review needs a scene with an authored cloth panel');
     if (opt.bake !== undefined && typeof opt.bake !== 'string') die('--bake needs a JSON output filename');
+    if (opt.compact !== undefined && (opt.compact !== true || !opt.bake)) die('--compact needs --bake take.json');
     const sourceTime = num('pose', demo.selected());
     demo.start(sourceTime);
     review.advance(num('through', 30));
@@ -3956,7 +3957,8 @@ const CMD = {
       const take = review.bake();
       bake = path.resolve(opt.bake);
       fs.mkdirSync(path.dirname(bake), { recursive: true });
-      fs.writeFileSync(bake, JSON.stringify(take) + '\n');
+      const payload = opt.compact ? await lib().KIT.cloth.review.pack(take) : take;
+      fs.writeFileSync(bake, JSON.stringify(payload) + '\n');
     }
     const regions = Object.fromEntries(['pin', 'free', 'protected'].map(role => [role, review.regions().filter(value => value === role).length]));
     process.stdout.write(JSON.stringify({ scene: world.id, sourceTime: demo.selected(),

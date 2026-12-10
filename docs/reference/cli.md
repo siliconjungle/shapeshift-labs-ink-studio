@@ -868,7 +868,7 @@ ink-studio <command> <diorama id | lab/file.js> [options]
   timeline <scene> [--at seconds] [--from seconds --to seconds] [--out report.json]  sample tracks and export cues
   authored-contacts <id> [--at seconds] [--out report.json]  inspect contact ranges and socket transfer timing
   motion-fx <id> [--at seconds] [--out report.json]  inspect keyed FX layers and sampled effect output
-  cloth-review <id> [--pose seconds] [--through seconds] [--bake take.json]  preview a cloth pose and optionally bake it
+  cloth-review <id> [--pose seconds] [--through seconds] [--bake take.json] [--compact]  preview a cloth pose and optionally bake it
   wardrobe bake <plan.json> --out take.json [--cache directory]   sew and simulate garment layers for deterministic replay
   wardrobe sample <plan.json> <take.json> [--frame N --out frame.json]   export panels, groom paths and articulated feather meshes
   wardrobe preview <plan.json> <take.json> --out frame.png [--frame N --view view.json]   render a saved wardrobe frame
