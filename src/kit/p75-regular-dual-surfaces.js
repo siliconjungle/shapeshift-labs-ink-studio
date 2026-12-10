@@ -32,22 +32,35 @@
     if (!Number.isSafeInteger(voxels) || voxels > maxCells || gridSize > maxSamples)
       throw new Error('Dual extraction exceeds its lattice budget');
     const grid = new Float64Array(gridSize), vox = topology ? new Int32Array(voxels).fill(-1) : null,
-      world = coord => coord.map((v,i)=>latticeBounds ? (latticeBounds.min[i] + v) * cell :
-        v===lattice[i]-1 ? bounds.max[i] : bounds.min[i]+v*spacing[i]),
+      coordinate = (v,i) => latticeBounds ? (latticeBounds.min[i] + v) * cell :
+        v===lattice[i]-1 ? bounds.max[i] : bounds.min[i]+v*spacing[i],
+      world = coord => coord.map(coordinate),
       index = ([x,y,z])=>x+lattice[0]*(y+lattice[1]*z),
       atCell = ([x,y,z])=>x+counts[0]*(y+counts[1]*z),
       points = [], normals = [], errors = [], active = [], hitCache = new Map(),
       work = { cells:voxels, samples:0, active:0 };
+    const sampleGrid = G.sdfSampling?.grid(field), read = sampleGrid?.sample ?? field;
     function evalAt(x,y,z) {
       if (work.samples >= maxSamples) throw new Error('Dual extraction exceeds its signed field sample budget');
       work.samples++;
-      const d = field(x,y,z)-iso;
+      const d = read(x,y,z)-iso;
       if (!Number.isFinite(d)) throw new Error('Dual extraction field must be finite');
       return d;
     }
-    for(let z=0,i=0;z<lattice[2];z++) for(let y=0;y<lattice[1];y++) for(let x=0;x<lattice[0];x++,i++) {
-      const d = evalAt(...world([x,y,z]));
-      grid[i] = Math.abs(d) <= 1e-12 * quantum ? 0 : d;
+    if (sampleGrid) {
+      const [xs,ys,zs] = lattice.map((length, axis) => Float64Array.from({ length }, (_, i) => coordinate(i,axis)));
+      sampleGrid.fill(xs,ys,zs,grid);
+      work.samples = gridSize;
+      for (let i=0;i<gridSize;i++) {
+        const d = grid[i]-iso;
+        if (!Number.isFinite(d)) throw new Error('Dual extraction field must be finite');
+        grid[i] = Math.abs(d) <= 1e-12 * quantum ? 0 : d;
+      }
+    } else {
+      for(let z=0,i=0;z<lattice[2];z++) for(let y=0;y<lattice[1];y++) for(let x=0;x<lattice[0];x++,i++) {
+        const d = evalAt(...world([x,y,z]));
+        grid[i] = Math.abs(d) <= 1e-12 * quantum ? 0 : d;
+      }
     }
     for(let z=0,slot=0;z<counts[2];z++) for(let y=0;y<counts[1];y++) for(let x=0;x<counts[0];x++,slot++) {
       const coords = H.corners.map(([a,b,c])=>[x+a,y+b,z+c]), samples = coords.map(p=>grid[index(p)]);
