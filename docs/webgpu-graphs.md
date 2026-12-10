@@ -210,6 +210,13 @@ transmittance is at most 1/1024, and each half stops when all its pixels
 finish. A stationary view can reuse the bins while changing the background
 or the output texture.
 
+Use `gaussianRaster: 'tiles-paired'` to let each lane composite two adjacent
+pixels from the same splat batch. Each pixel still has independent coverage,
+blending and early termination. This can reduce GPU time for small splats or
+thin strokes. Results depend on the scene and GPU, so compare
+`gpuMs.raster` across your camera path before enabling it. A frame report
+with `pairedRaster: true` used this mode.
+
 Tile compositing accumulates in float on the GPU before writing the output.
 Expect small color differences from blending directly into an 8-bit target.
 Profile the intended views before enabling it. Sparse clouds often draw

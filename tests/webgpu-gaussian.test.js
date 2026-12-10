@@ -116,6 +116,15 @@ test('WebGPU keeps a multi-tile Gaussian order deterministic after offscreen cul
   assert.equal(tiles.empty.profile.projectionReused, false);
   assert.deepEqual(tiles.restored.pixel, tiles.first.pixel);
   assert.equal(tiles.compensated.profile.tiledRaster, undefined);
+  assert.equal(tiles.paired.profile.tiledRaster, true);
+  assert.equal(tiles.paired.profile.pairedRaster, true);
+  assert.equal(tiles.paired.profile.projectionReused, true);
+  assert.equal(tiles.paired.samePixels, true);
+  assert.equal(tiles.pairedEmpty.profile.pairedRaster, true);
+  assert.equal(tiles.pairedEmpty.profile.visible, 0);
+  assert.deepEqual(tiles.pairedEmpty.pixel, [32, 64, 128, 255]);
+  assert.equal(tiles.pairedFallback.profile.pairedRaster, undefined);
+  assert.equal(tiles.pairedFallback.profile.tiledRaster, undefined);
   for (const { reference, tiled, paintedPixels, maxDelta } of tiles.ellipseRows) {
     assert.equal(reference.visible, 1);
     assert.equal(tiled.visible, 1);
@@ -286,6 +295,14 @@ async function fixture({ createGaussianSplatRenderer, createGaussianContourResol
   tiles.restored = await capture(cameraTarget, false, 32, null, tileOptions);
   tiles.compensated = await capture(cameraTarget, false, 32, null,
     { ...tileOptions, gaussianFilter: { footprint: 'compensated' } });
+  const pairedOptions = { gaussianRaster: 'tiles-paired' };
+  const normalTileFrame = await capture(cameraTarget, false, 32, null, tileOptions, 32, true);
+  const pairedTileFrame = await capture(cameraTarget, false, 32, null, pairedOptions, 32, true);
+  tiles.paired = { profile: pairedTileFrame.profile,
+    samePixels: pairedTileFrame.pixel.every((v, i) => v === normalTileFrame.pixel[i]) };
+  tiles.pairedEmpty = await capture(offscreen, false, 64, null, { ...edgeTiles, ...pairedOptions }, 64);
+  tiles.pairedFallback = await capture(cameraTarget, false, 32, null,
+    { ...pairedOptions, gaussianFilter: { footprint: 'compensated' } });
 
   tiles.ellipseRows = [];
   for (const [angle, x, y, opacity] of [[.7, 0, 0, .88], [-.7, .67, -.54, .9], [.94, -.81, .54, .12], [-.9, -.76, -.41, .025]]) {
