@@ -113,7 +113,17 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 }
 `;
 
-const rasterShader = common + /* wgsl */ `
+const pairedOpacity = /* wgsl */ `
+fn opacityAt(pixel: vec2f, sample: Sample) -> f32 {
+  let delta = pixel - sample.center;
+  let uv = vec2f(dot(delta, sample.invX), dot(delta, sample.invY));
+  let radius = dot(uv, uv);
+  if (!(radius <= 1.0)) { return 0.0; }
+  return min(.99, sample.color.a * exp(-4.5 * radius));
+}
+`;
+
+const rasterShader = paired => common + /* wgsl */ `
 @group(0) @binding(4) var<storage, read> masks: array<u32>;
 @group(0) @binding(5) var output: texture_storage_2d<rgba16float, write>;
 
@@ -161,18 +171,34 @@ fn nextRank(start: u32, cursor: ptr<function, Cursor>) -> u32 {
   return (*cursor).fineWord * 32u + bit;
 }
 
-@compute @workgroup_size(${rasterWidth}, ${rasterHeight})
+${paired ? pairedOpacity : ''}
+@compute @workgroup_size(${rasterWidth}, ${paired ? rasterHeight / 2 : rasterHeight})
 fn main(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup_id) tile: vec3u,
     @builtin(local_invocation_index) lane: u32) {
   let size = settings.size;
   let origin = tile.xy * vec2u(${rasterWidth}u, ${rasterHeight}u);
   let parent = origin / ${gaussianTileSize}u;
   let start = (parent.y * settings.grid.x + parent.x) * settings.stride;
+  ${paired ? `
+  let a = vec2u(id.x, id.y * 2u);
+  let b = a + vec2u(0u, 1u);
+  let insideA = all(a < size);
+  let insideB = all(b < size);
+  let pixelA = vec2f(a) + .5 - vec2f(size) * .5;
+  let pixelB = vec2f(b) + .5 - vec2f(size) * .5;
+  var unfinishedA = insideA;
+  var unfinishedB = insideB;
+  var transmittanceA = 1.0;
+  var transmittanceB = 1.0;
+  var rgbA = vec3f(0);
+  var rgbB = vec3f(0);
+  ` : `
   let inside = all(id.xy < size);
   let pixel = vec2f(id.xy) + .5 - vec2f(size) * .5;
   var unfinished = inside;
   var transmittance = 1.0;
   var rgb = vec3f(0);
+  `}
   var cursor: Cursor;
   if (lane == 0u) {
     let owned = min(vec2u(${rasterWidth}u, ${rasterHeight}u), size - origin);
@@ -202,6 +228,37 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup_id) tile: v
         vec4f(unpack4x8unorm(ellipse.rgb).rgb, ellipse.alpha));
     }
     workgroupBarrier();
+    ${paired ? `
+    // Each lane shares the sample load and keeps independent blend and stop states.
+    if (unfinishedA || unfinishedB) {
+      for (var i = 0u; i < count; i++) {
+        let sample = samples[i];
+        if (unfinishedA) {
+          let alpha = opacityAt(pixelA, sample);
+          if (alpha >= ${gaussianOpacityCutoff}) {
+            rgbA += (transmittanceA * alpha) * sample.color.rgb;
+            transmittanceA *= 1.0 - alpha;
+            if (transmittanceA <= 1.0 / 1024.0) {
+              unfinishedA = false;
+              atomicSub(&remaining, 1u);
+            }
+          }
+        }
+        if (unfinishedB) {
+          let alpha = opacityAt(pixelB, sample);
+          if (alpha >= ${gaussianOpacityCutoff}) {
+            rgbB += (transmittanceB * alpha) * sample.color.rgb;
+            transmittanceB *= 1.0 - alpha;
+            if (transmittanceB <= 1.0 / 1024.0) {
+              unfinishedB = false;
+              atomicSub(&remaining, 1u);
+            }
+          }
+        }
+        if (!unfinishedA && !unfinishedB) { break; }
+      }
+    }
+    ` : `
     if (unfinished) {
       for (var i = 0u; i < count; i++) {
         let sample = samples[i];
@@ -221,11 +278,21 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup_id) tile: v
         }
       }
     }
+    `}
     workgroupBarrier();
   }
+  ${paired ? `
+  if (insideA) {
+    textureStore(output, a, vec4f(rgbA + settings.background.rgb * transmittanceA, 1));
+  }
+  if (insideB) {
+    textureStore(output, b, vec4f(rgbB + settings.background.rgb * transmittanceB, 1));
+  }
+  ` : `
   if (inside) {
     textureStore(output, id.xy, vec4f(rgb + settings.background.rgb * transmittance, 1));
   }
+  `}
 }
 `;
 
@@ -237,7 +304,8 @@ export function createGaussianTiles(device, resolve, group) {
     compute: { module: device.createShaderModule({ label, code }), entryPoint: 'main' } });
   const clear = compute('Clear Gaussian tile masks', clearShader);
   const bin = compute('Bin depth-ordered Gaussian splats', binShader);
-  const raster = compute('Composite front-to-back Gaussian tiles', rasterShader);
+  const raster = compute('Composite front-to-back Gaussian tiles', rasterShader(false));
+  let pairedRaster;
   const settings = device.createBuffer({ size: 48, usage: usage.COPY_DST | usage.UNIFORM });
   const uniform = new Uint32Array(12), floats = new Float32Array(uniform.buffer);
   let current;
@@ -292,10 +360,15 @@ export function createGaussianTiles(device, resolve, group) {
       pass.dispatchWorkgroups(Math.ceil(input / binLanes));
       pass.end();
     },
-    draw(encoder, tile, output, startTime, endTime) {
+    draw(encoder, tile, output, startTime, endTime, paired) {
+      if (paired && !tile.pairedRaster) {
+        pairedRaster ??= compute('Composite adjacent Gaussian pixels', rasterShader(true));
+        tile.pairedRaster = group(pairedRaster, settings, tile.work.ellipses, tile.work.keys, tile.work.draw, tile.masks,
+          { binding: 5, resource: tile.color.createView() });
+      }
       const pass = encoder.beginComputePass({ label: 'Composite Gaussian tiles', ...startTime });
-      pass.setPipeline(raster);
-      pass.setBindGroup(0, tile.raster);
+      pass.setPipeline(paired ? pairedRaster : raster);
+      pass.setBindGroup(0, paired ? tile.pairedRaster : tile.raster);
       pass.dispatchWorkgroups(Math.ceil(tile.width / rasterWidth), Math.ceil(tile.height / rasterHeight));
       pass.end();
       const finish = encoder.beginRenderPass({ label: 'Resolve Gaussian tile color',
