@@ -525,7 +525,10 @@
               fv = (b + 0.5) / per,
               ramp = pattern((i + fu) / (nu - 1), (j + fv) / (nv - 1));
             if (!ramp) continue;
-            dabs.push([i, j, fu, fv, ramp.map(c => pack(B, c))]);
+            const corner = (j * nu + i) * 3;
+            const weights = [(1 - fu) * (1 - fv), fu * (1 - fv), (1 - fu) * fv, fu * fv];
+            dabs.push({ i, j, corner, weights, own: (fu < 0.5 ? 0 : 1) + (fv < 0.5 ? 0 : 2),
+              colors: ramp.map(c => pack(B, c)) });
             B.iso(0, -99, 0, 0.05, B.P[ramp[0]], 3, { nd: true });
           }
     const R = (cell / per) * 0.72,
@@ -533,37 +536,30 @@
       amb = o.amb === undefined ? 0.3 : o.amb,
       k = o.sunK === undefined ? 0.75 : o.sunK,
       NRM = new Float32Array(nu * nv * 3);
+    const normal = [0, 0, 0], across = nu * 3;
     function draw(st, X, offset, torn) {
-      const id = (i, j) => offset + j * nu + i;
-      // a normal at every point, from its neighbours
-      for (let j = 0; j < nv; j++)
+      const start = offset * 3;
+      // At every grid point the centered tangents supply the cloth normal.
+      for (let j = 0; j < nv; j++) {
+        const row = j * across, back = j > 0 ? across : 0, forward = j + 1 < nv ? across : 0;
         for (let i = 0; i < nu; i++) {
-          const a = id(Math.max(0, i - 1), j) * 3,
-            b = id(Math.min(nu - 1, i + 1), j) * 3,
-            c = id(i, Math.max(0, j - 1)) * 3,
-            d = id(i, Math.min(nv - 1, j + 1)) * 3,
-            du = [X[b] - X[a], X[b + 1] - X[a + 1], X[b + 2] - X[a + 2]],
-            dv = [X[d] - X[c], X[d + 1] - X[c + 1], X[d + 2] - X[c + 2]],
-            nn = norm(cross(du, dv)),
-            q = (j * nu + i) * 3;
-          NRM[q] = nn[0];
-          NRM[q + 1] = nn[1];
-          NRM[q + 2] = nn[2];
+          const q = row + i * 3, p = start + q;
+          const a = i > 0 ? p - 3 : p, b = i + 1 < nu ? p + 3 : p;
+          const c = p - back, d = p + forward;
+          const ux = X[b] - X[a], uy = X[b + 1] - X[a + 1], uz = X[b + 2] - X[a + 2];
+          const vx = X[d] - X[c], vy = X[d + 1] - X[c + 1], vz = X[d + 2] - X[c + 2];
+          const x = uy * vz - uz * vy, y = uz * vx - ux * vz, z = ux * vy - uy * vx;
+          const length = Math.hypot(x, y, z) || 1;
+          NRM[q] = x / length;
+          NRM[q + 1] = y / length;
+          NRM[q + 2] = z / length;
         }
+      }
       for (let m = 0; m < dabs.length; m++) {
-        const [i, j, fu, fv, cols] = dabs[m],
-          c00 = id(i, j) * 3,
-          c10 = id(i + 1, j) * 3,
-          c01 = id(i, j + 1) * 3,
-          c11 = id(i + 1, j + 1) * 3,
-          n00 = (j * nu + i) * 3,
-          n10 = n00 + 3,
-          n01 = n00 + nu * 3,
-          n11 = n01 + 3;
-        let w00 = (1 - fu) * (1 - fv),
-          w10 = fu * (1 - fv),
-          w01 = (1 - fu) * fv,
-          w11 = fu * fv;
+        const { i, j, corner: n00, weights, own, colors: cols } = dabs[m];
+        const n10 = n00 + 3, n01 = n00 + across, n11 = n01 + 3;
+        const c00 = start + n00, c10 = start + n10, c01 = start + n01, c11 = start + n11;
+        let w00 = weights[0], w10 = weights[1], w01 = weights[2], w11 = weights[3];
         /* torn: a corner on the far side of a broken thread from the dab's own corner no longer carries it, so the cell parts along
            the tear instead of stretching across it */
         if (torn) {
@@ -574,8 +570,7 @@
           if (top || bot || lef || rig) {
             // the corners 0 (top left), 1 (top right), 2 (bottom left), 3 (bottom right), and which edges still join them: walk
             // from the dab's own corner along the edges that are whole
-            const own = (fu < 0.5 ? 0 : 1) + (fv < 0.5 ? 0 : 2),
-              E = [
+            const E = [
                 [0, 1, !top],
                 [2, 3, !bot],
                 [0, 2, !lef],
@@ -597,17 +592,20 @@
             w11 /= ws;
           }
         }
-        const nn = norm(
-            [0, 1, 2].map(q => NRM[n00 + q] * w00 + NRM[n10 + q] * w10 + NRM[n01 + q] * w01 + NRM[n11 + q] * w11)
-          ),
-          x = X[c00] * w00 + X[c10] * w10 + X[c01] * w01 + X[c11] * w11,
+        for (let q = 0; q < 3; q++)
+          normal[q] = NRM[n00 + q] * w00 + NRM[n10 + q] * w10 + NRM[n01 + q] * w01 + NRM[n11 + q] * w11;
+        const length = Math.hypot(normal[0], normal[1], normal[2]) || 1;
+        normal[0] /= length;
+        normal[1] /= length;
+        normal[2] /= length;
+        const x = X[c00] * w00 + X[c10] * w10 + X[c01] * w01 + X[c11] * w11,
           y = X[c00 + 1] * w00 + X[c10 + 1] * w10 + X[c01 + 1] * w01 + X[c11 + 1] * w11,
           z = X[c00 + 2] * w00 + X[c10 + 2] * w10 + X[c01 + 2] * w01 + X[c11 + 2] * w11,
-          nl = nn[0] * sun[0] + nn[1] * sun[1] + nn[2] * sun[2],
+          nl = normal[0] * sun[0] + normal[1] * sun[1] + normal[2] * sun[2],
           // both faces of cloth are lit; the one turned from the sun a little less (light comes through it)
           l = amb + k * (nl > 0 ? nl : -nl * 0.75),
           ci = Math.max(0, Math.min(cols.length - 1, Math.floor(l * cols.length)));
-        put(st, first + m, x, y, z, nn, R, thin, cols[ci]);
+        put(st, first + m, x, y, z, normal, R, thin, cols[ci]);
       }
     }
     const strokes = [];
