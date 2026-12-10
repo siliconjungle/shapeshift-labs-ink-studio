@@ -4,6 +4,11 @@
   const { integer, range, pixels, color, sdfExtent, sdfSampler } = P.sceneGraphSupport;
   const clamp = n => Math.max(0, Math.min(1, n));
 
+  function shadeByte(level, pigment, shadeSteps) {
+    const resolved = shadeSteps ? Math.round(clamp(level) * shadeSteps) / shadeSteps : clamp(level);
+    return Math.round(255 * clamp(pigment * (.23 + resolved * 1.05)));
+  }
+
   function rasterFrame({ w, h, rgb, alpha }) {
     const data = new Uint8Array(w * h * 4);
     for (let i = 0, j = 0; i < w * h; i++, j += 4) {
@@ -87,11 +92,6 @@
       return Infinity;
     }
 
-    function shadeByte(level, pigment) {
-      const resolved = shadeSteps ? Math.round(clamp(level) * shadeSteps) / shadeSteps : clamp(level);
-      return Math.round(255 * clamp(pigment * (.23 + resolved * 1.05)));
-    }
-
     function recordLight(at, heading, reach, cast, gain, rgb) {
       pending[at] = heading[0];
       pending[at + 1] = heading[1];
@@ -111,7 +111,8 @@
       }
       // Visibility only adds nonnegative light. Each bound adds it in the
       // same order as the renderer, including near shade transitions.
-      if (low.every((level, i) => shadeByte(level, ink[i]) === shadeByte(high[i], ink[i]))) return low;
+      if (low.every((level, i) =>
+        shadeByte(level, ink[i], shadeSteps) === shadeByte(high[i], ink[i], shadeSteps))) return low;
       for (let at = 0; at < end; at += 8) {
         if (pending[at + 4] && trace(origin, [pending[at], pending[at + 1], pending[at + 2]], 0, pending[at + 3]) < Infinity)
           continue;
@@ -164,7 +165,7 @@
       }
       const surface = tags?.(u, v, w), ink = surface?.color ?? base;
       if (pendingEnd) lit = resolveLights(pendingEnd, originBias, ink, lit);
-      for (let i = 0; i < 3; i++) rgb[p * 3 + i] = shadeByte(lit[i], ink[i]);
+      for (let i = 0; i < 3; i++) rgb[p * 3 + i] = shadeByte(lit[i], ink[i], shadeSteps);
       hits++;
       if (alpha) alpha[p] = 255;
       coverage[p] = 1;
