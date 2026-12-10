@@ -218,6 +218,13 @@ thin strokes. Results depend on the scene and GPU, so compare
 `gpuMs.raster` across your camera path before enabling it. A frame report
 with `pairedRaster: true` used this mode.
 
+Use `gaussianRaster: 'tiles-row'` to composite four horizontal pixels per
+lane. They share the splat load and the vertical offset. The renderer
+still evaluates the Gaussian and blends in depth order for each pixel.
+This can help with wide marks and long strokes. Small splats can be slower
+with this mode, so compare a representative set of camera views before
+selecting it. A frame report with `rowRaster: true` used this mode.
+
 Tile compositing accumulates in float on the GPU before writing the output.
 Expect small color differences from blending directly into an 8-bit target.
 Profile the intended views before enabling it. Sparse clouds often draw
