@@ -4,6 +4,11 @@
   const { integer, range, pixels, color, sdfExtent, sdfSampler } = P.sceneGraphSupport;
   const clamp = n => Math.max(0, Math.min(1, n));
 
+  function shadeByte(level, pigment, shadeSteps) {
+    const resolved = shadeSteps ? Math.round(clamp(level) * shadeSteps) / shadeSteps : clamp(level);
+    return Math.round(255 * clamp(pigment * (.23 + resolved * 1.05)));
+  }
+
   function rasterFrame({ w, h, rgb, alpha }) {
     const data = new Uint8Array(w * h * 4);
     for (let i = 0, j = 0; i < w * h; i++, j += 4) {
@@ -32,6 +37,18 @@
     const illumination = A.lightOptions(lights);
     const sun = illumination.liveSun ?? A.light('sun').settings;
     const locals = AreaLights.prepare(illumination.areaLights, { time });
+    const shadeSteps = Math.max(0, shades - 1);
+    const ambientShade = Math.round(clamp(sun.ambient) * shadeSteps);
+    const saturated = shadeSteps ? ambientShade === shadeSteps : sun.ambient >= 1;
+    const shadowCaster = shadows && !saturated;
+    const sunCastsShadow = shadowCaster && sun.shadows && sun.intensity > 0;
+    // With no other lights, both sun outcomes stay in the ambient bin
+    // until the full sunlight reaches its upper rounding boundary.
+    const sunShadowThreshold = locals.length === 0 && shadeSteps ? ambientShade + .5 : 0;
+    // Broad bins can hide the whole range of several coloured lights.
+    const boundLocals = shadowCaster && shadeSteps >= 1 && shadeSteps <= 3 && locals.some(light => light.shadows);
+    const pending = boundLocals ? new Float64Array((locals.length + 1) * 8) : null;
+    const white = [1, 1, 1];
     if (size * steps * (2 + locals.length) > 84e6) throw new RangeError('Signed-field lights exceed the ray work budget');
     const tags = A.sdfTags(source, time);
     const { objects, materials, objectIndex, materialIndex } = A.sdfTagCatalog([source], 'signed-field');
@@ -75,6 +92,35 @@
       return Infinity;
     }
 
+    function recordLight(at, heading, reach, cast, gain, rgb) {
+      pending[at] = heading[0];
+      pending[at + 1] = heading[1];
+      pending[at + 2] = heading[2];
+      pending[at + 3] = reach;
+      pending[at + 4] = Number(cast);
+      for (let i = 0; i < 3; i++) pending[at + 5 + i] = gain * rgb[i];
+      return at + 8;
+    }
+
+    function resolveLights(end, origin, ink, lit) {
+      const low = lit.slice(), high = lit.slice();
+      for (let at = 0; at < end; at += 8) for (let i = 0; i < 3; i++) {
+        const value = pending[at + 5 + i];
+        if (!pending[at + 4]) low[i] += value;
+        high[i] += value;
+      }
+      // Visibility only adds nonnegative light. Each bound adds it in the
+      // same order as the renderer, including near shade transitions.
+      if (low.every((level, i) =>
+        shadeByte(level, ink[i], shadeSteps) === shadeByte(high[i], ink[i], shadeSteps))) return low;
+      for (let at = 0; at < end; at += 8) {
+        if (pending[at + 4] && trace(origin, [pending[at], pending[at + 1], pending[at + 2]], 0, pending[at + 3]) < Infinity)
+          continue;
+        for (let i = 0; i < 3; i++) lit[i] += pending[at + 5 + i];
+      }
+      return lit;
+    }
+
     for (let y = 0, p = 0; y < height; y++) for (let x = 0; x < width; x++, p++) {
       const tile = tiles ? (x>>3)+(y>>3)*tiles.cols : -1;
       if (tiles && !Number.isFinite(tiles.near[tile])) {
@@ -94,9 +140,13 @@
         sample(u, v + epsilon, w) - sample(u, v - epsilon, w), sample(u, v, w + epsilon) - sample(u, v, w - epsilon)],
       V.mul(direction, -1));
       const originBias = V.mad(point, n, epsilon * 5), sunDot = Math.max(0, V.dot(n, sun.direction));
-      const visible = sunDot > 0 && (!shadows || !sun.shadows ||
-        trace(originBias, sun.direction, 0, radius * 2.5) === Infinity);
-      const level = sun.ambient + (visible ? sun.intensity * sunDot : 0), lit = [level, level, level];
+      const direct = sun.intensity * sunDot, bright = sun.ambient + direct;
+      let pendingEnd = 0, level = sun.ambient;
+      if (boundLocals) {
+        if (direct > 0) pendingEnd = recordLight(0, sun.direction, radius * 2.5, sunCastsShadow, direct, white);
+      } else if (sunDot > 0 && (!sunCastsShadow || bright * shadeSteps >= sunShadowThreshold &&
+          trace(originBias, sun.direction, 0, radius * 2.5) === Infinity)) level = bright;
+      let lit = [level, level, level];
       for (const light of locals) {
         const delta = V.sub(light.at, point), range = V.len(delta);
         if (range < 1e-7 || range >= light.radius) continue;
@@ -106,15 +156,16 @@
           const incidence = -V.dot(light.normal, heading);
           facing *= Math.max(0, light.twoSided ? Math.abs(incidence) : incidence);
         }
-        if (facing <= 0 || shadows && light.shadows && trace(originBias, heading, 0, range - epsilon * 2) < Infinity) continue;
+        const reach = range - epsilon * 2;
+        if (facing <= 0 || !boundLocals && shadowCaster && light.shadows && trace(originBias, heading, 0, reach) < Infinity) continue;
         const gain = facing * (1 - range / light.radius) ** 2 * light.intensity;
-        for (let i = 0; i < 3; i++) lit[i] += gain * light.rgb[i];
+        if (boundLocals) {
+          if (gain > 0) pendingEnd = recordLight(pendingEnd, heading, reach, light.shadows, gain, light.rgb);
+        } else for (let i = 0; i < 3; i++) lit[i] += gain * light.rgb[i];
       }
       const surface = tags?.(u, v, w), ink = surface?.color ?? base;
-      for (let i = 0; i < 3; i++) {
-        const resolved = shades > 1 ? Math.round(clamp(lit[i]) * (shades - 1)) / (shades - 1) : clamp(lit[i]);
-        rgb[p * 3 + i] = Math.round(255 * clamp(ink[i] * (.23 + resolved * 1.05)));
-      }
+      if (pendingEnd) lit = resolveLights(pendingEnd, originBias, ink, lit);
+      for (let i = 0; i < 3; i++) rgb[p * 3 + i] = shadeByte(lit[i], ink[i], shadeSteps);
       hits++;
       if (alpha) alpha[p] = 255;
       coverage[p] = 1;
