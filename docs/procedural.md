@@ -2819,6 +2819,12 @@ direction, maxDistance})` returns the first hit's point and distance, or
 `null` for a miss. The first ray builds the cell index for the snapshot.
 The lattice supports 2–513 points per axis and up to 2 million total.
 
+The sampled renderer can probe the last occluder cell seen by a light in
+the current render. An interior sign change on the current ray proves
+occlusion without searching from the beginning. A missed hint or an
+uncertain crossing uses the ordinary front-to-back traversal. Primary
+rays and raycast distances use the first-crossing solver.
+
 `K.sdfgrid(sd, lo, hi, cell).reinitialize({passes: 2})` starts fast
 sweeping from interpolated subcell crossings. It preserves field sign
 and restores distance units after editing or scaling a signed field.
