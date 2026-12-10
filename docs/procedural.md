@@ -2847,10 +2847,12 @@ request more resolution in authored regions. `lookup` returns a leaf
 and `at` reconstructs a local trilinear scalar estimate.
 
 When meshing, slicing or rendering a CSG field built from Studio's native
-SDF primitives, repeated samples within a brick reuse a smaller expression.
-Distance bounds remove branches that cannot win anywhere in that brick.
-The original operand order resolves ties and keeps surface IDs and cut
-materials consistent. Custom field functions use their original evaluator.
+SDF primitives, the evaluator flattens nested unions and intersections
+before compiling each brick. When multiple operands refer to the same
+native geometry, the first retains its surface tags. Distance bounds remove
+branches that cannot win anywhere in the brick. The original operand order
+resolves ties and keeps surface IDs and cut materials consistent. Custom
+field functions use their original evaluator.
 [Lipschitz Pruning](https://wbrbr.org/publications/LipschitzPruning/)
 
 Regular-grid extraction evaluates eligible native CSG bricks in Float64

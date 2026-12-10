@@ -107,6 +107,35 @@ test('compiled CSG bricks preserve exact distances, tied cut materials and octre
   assert.deepEqual(accelerated.tree.work, original.tree.work);
 });
 
+test('native CSG shares repeated geometry and keeps the first material in a tie', () => {
+  const solid = A.transformSDF(A.shape('box', { half: [.7, .6, .5], round: .1 }),
+    { position: [.2, 0, .1], scale: [-1, .9, 1.1], rotation: [0, .25, 0] });
+  const painted = id => A.tagSDF(solid, { objectId: 'block', materialId: id });
+  const first = painted('first'), second = painted('second');
+  const detail = A.shape('sphere', { center: [3, 0, 0], radius: .4 });
+  const nested = A.combineSDF([A.combineSDF([first, detail]), second]);
+  const clip = A.combineSDF([A.combineSDF([first, second], { operation: 'intersection' }),
+    second], { operation: 'intersection' });
+  for (const model of [nested, clip]) {
+    const read = A.sdfTags(model);
+    for (const z of [-.5, 0, .5]) {
+      assert.equal(read(.2, 0, z).materialId, 'first');
+      assert.equal(model(.2, 0, z), solid(.2, 0, z));
+    }
+    assert(A.sdfTagCatalog([model]).materials.includes('second'));
+  }
+
+  const body = A.tagSDF(A.shape('box', { half: [2, 2, 2] }), { objectId: 'plate', materialId: 'body' });
+  const cut = A.combineSDF([body, first, second], { operation: 'subtract' });
+  assert.deepEqual(A.sdfTags(cut)(.2, 0, .1), { objectId: 'plate', materialId: 'first', color: null });
+  assert.equal(cut(.2, 0, .1), -solid(.2, 0, .1));
+
+  let calls = 0;
+  const custom = A.boundSDF(() => -(++calls), solid.bounds);
+  assert.equal(A.combineSDF([A.combineSDF([custom, custom]), custom])(.2, 0, 0), -3);
+  assert.equal(calls, 3);
+});
+
 test('native CSG batches preserve signed distances, cut geometry and painted splats', () => {
   const stone = A.tagSDF(A.shape('box', { half: [.21, .31, .2], round: .05 }),
     { materialId: 'stone' });
