@@ -2837,6 +2837,12 @@ The original operand order resolves ties and keeps surface IDs and cut
 materials consistent. Custom field functions use their original evaluator.
 [Lipschitz Pruning](https://wbrbr.org/publications/LipschitzPruning/)
 
+Regular-grid extraction evaluates eligible native CSG bricks in Float64
+batches and reuses the same pruned expressions at surface crossings.
+Sculpt meshes and their derived splats use this path when their sparse
+brick field has a native CSG base. Local edits still apply their original
+offset samples and material IDs.
+
 `geometry.stitchVoxelLevels(tree)` splits shared primal edges where
 finer cells meet them. It joins those edges to the same neighboring dual
 vertices on both levels, producing transition triangles and quads. Mesh

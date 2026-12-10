@@ -197,9 +197,12 @@
       }
       function distance(x, y, z, fallback = base) {
         const p = queries(x, y, z), value = checked(fallback(x, y, z));
-        const i = Math.floor(p[0]), j = Math.floor(p[1]), k = Math.floor(p[2]);
+        return withOffset(p[0], p[1], p[2], value);
+      }
+      function withOffset(x, y, z, value) {
+        const i = Math.floor(x), j = Math.floor(y), k = Math.floor(z);
         if (!affectsLatticeColumn(i, k)) return value;
-        const u = p[0] - i, v = p[1] - j, w = p[2] - k;
+        const u = x - i, v = y - j, w = z - k;
         const [key, index] = location(i, j, k);
         const slice = brickSize * brickSize;
         const oneBrick = (u === 0 || index % brickSize !== brickSize - 1) &&
@@ -215,6 +218,18 @@
         const plane = dz => v === 0 ? row(0, dz) : mix(row(0, dz), row(1, dz), v);
         return checked(value + (w === 0 ? plane(0) : mix(plane(0), plane(1), w)));
       }
+      const sampling = P.geometry?.sdfSampling, baseGrid = sampling?.grid(base);
+      if (baseGrid) sampling.setGrid(distance, {
+        sample: (x,y,z) => distance(x,y,z,baseGrid.sample),
+        fill(xs, ys, zs, out) {
+          if (!xs.every(pointOK) || !ys.every(pointOK) || !zs.every(pointOK))
+            throw new RangeError('Sparse brick queries need bounded finite XYZ coordinates');
+          baseGrid.fill(xs,ys,zs,out);
+          const gx=xs.map(lattice), gy=ys.map(lattice), gz=zs.map(lattice);
+          for (let z=0,i=0;z<gz.length;z++) for (let y=0;y<gy.length;y++) for (let x=0;x<gx.length;x++,i++)
+            out[i]=withOffset(gx[x],gy[y],gz[z],checked(out[i]));
+        }
+      });
       function attributes(x, y, z) {
         const [i, j, k] = queries(x, y, z).map(Math.round), [key, index] = location(i, j, k);
         const brick = map.get(key) ?? empty;
