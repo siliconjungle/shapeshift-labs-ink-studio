@@ -438,7 +438,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 }
 `;
 
-export const rasterShader = (ray = false, local = false, contours = false, art = contours, pixelArea = false, preview = false) =>
+export const rasterShader = (ray = false, local = false, contours = false, art = contours, pixelArea = false, preview = false, visibility = false) =>
   camera(ray, local, contours, art) + (local ? captureTransparency : '') + (pixelArea ? pixelAreaShader : '') + /* wgsl */ `
 ${contours ? 'override nativeGrid: bool = false;' : ''}
 @group(0) @binding(1) var<storage, read> ellipses: array<Ellipse>;
@@ -448,6 +448,7 @@ struct Footprints {
   distance: array<f32>,
 }
 @group(0) @binding(3) var<storage, read> footprints: Footprints;
+${visibility ? '@group(0) @binding(4) var<storage, read> draw: array<u32>;' : ''}
 
 fn footprintCoverage(style: u32, p: vec2f) -> f32 {
   let slot = style - 1u;
@@ -471,10 +472,11 @@ struct Vertex {
   @location(4) @interpolate(flat) style: u32,
   ${contours ? '@location(5) @interpolate(flat) depth: f32,' : ''}
   ${pixelArea ? '@location(6) @interpolate(flat) area: vec4f,' : ''}
-  ${preview ? '@location(7) @interpolate(flat) seed: u32,' : ''}
+  ${preview || visibility ? '@location(7) @interpolate(flat) seed: u32,' : ''}
+  ${visibility ? '@location(8) @interpolate(flat) owner: u32,' : ''}
 }
 
-${preview ? `
+${preview || visibility ? `
 fn hash(value: u32) -> u32 {
   let state = value * 747796405u + 2891336453u;
   let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
@@ -483,7 +485,8 @@ fn hash(value: u32) -> u32 {
 ` : ''}
 
 @vertex
-fn vertex(@builtin(vertex_index) id: u32, @builtin(instance_index) instance: u32) -> Vertex {
+fn vertex(@builtin(vertex_index) id: u32, @builtin(instance_index) rank: u32) -> Vertex {
+  let instance = ${visibility ? 'draw[1] - 1u - rank' : 'rank'};
   let slot = keys[instance].w;
   let ellipse = ellipses[slot];
   let uv = vec2f(f32(id & 1u), f32(id >> 1u)) * 2.0 - 1.0;
@@ -549,18 +552,18 @@ fn vertex(@builtin(vertex_index) id: u32, @builtin(instance_index) instance: u32
   let depth = clamp((bitcast<f32>(keys[instance].x) - camera.art.y) / camera.art.z, 0.0, 1.0);
   let contourDepth = select(depth,-1.0,(ellipse.rgb >> 31u) != 0u);
   ` : ''}
-  ${preview ? `
+  ${preview || visibility ? `
   let reference = keys[instance];
   let vertexDepth = clamp((bitcast<f32>(reference.x) - camera.clip.x) / (camera.clip.y - camera.clip.x), 0.0, 1.0);
   let seed = hash(reference.y) ^ hash(reference.z + 0x9e3779b9u);
   ` : ''}
-  return Vertex(vec4f(position, ${preview ? 'vertexDepth' : '0.0'}, 1.0), sampleUV, vec4f(color.rgb, ${pixelArea ? 'alpha' : 'ellipse.alpha'})${ray ? ",raySlot" : local ? ",slot" : ""}${local ? ",instance" : ""},style${contours ? ',contourDepth' : ''}${pixelArea ? ',area' : ''}${preview ? ',seed' : ''});
+  return Vertex(vec4f(position, ${preview || visibility ? 'vertexDepth' : '0.0'}, 1.0), sampleUV, vec4f(color.rgb, ${pixelArea ? 'alpha' : 'ellipse.alpha'})${ray ? ",raySlot" : local ? ",slot" : ""}${local ? ",instance" : ""},style${contours ? ',contourDepth' : ''}${pixelArea ? ',area' : ''}${preview || visibility ? ',seed' : ''}${visibility ? ',reference.y' : ''});
 }
 
 ${contours ? 'struct Fragment { @location(0) color: vec4f, @location(1) depth: vec4f, }' : ''}
 ${preview ? 'struct PreviewFragment { @location(0) color: vec4f, @builtin(sample_mask) mask: u32, }' : ''}
 @fragment
-fn fragment(input: Vertex) -> ${contours ? 'Fragment' : preview ? 'PreviewFragment' : '@location(0) vec4f'} {
+fn fragment(input: Vertex) -> ${contours ? 'Fragment' : preview ? 'PreviewFragment' : visibility ? '@location(0) vec2u' : '@location(0) vec4f'} {
   var power = -4.5 * dot(input.uv,input.uv);
   ${local ? `
   let sample = ellipses[input.slot${ray ? ` & ${raySlotMask}` : ''}];
@@ -597,16 +600,21 @@ fn fragment(input: Vertex) -> ${contours ? 'Fragment' : preview ? 'PreviewFragme
   }
   ` : ''}
   if (alpha < minimum) { discard; }
-  ${preview ? `
+  ${preview || visibility ? `
   let seed = input.seed ^ (u32(input.position.x) * 0x1f123bb5u) ^ (u32(input.position.y) * 0x05491333u);
   let bits = hash(seed);
   let noise = f32(bits >> 8u) * (1.0 / 16777216.0);
+  ${visibility ? `
+  if (noise >= alpha) { discard; }
+  return vec2u(input.owner, 1u);
+  ` : `
   // Draw a stochastic number of covered samples with a rotated mask.
   let hits = u32(floor(4.0 * alpha + noise));
   if (hits == 0u) { discard; }
   let rotation = bits & 3u;
   let mask = (1u << hits) - 1u;
   return PreviewFragment(vec4f(input.color.rgb, 1.0), ((mask << rotation) | (mask >> (4u - rotation))) & 15u);
+  `}
   ` : `
   ${local ? 'captureLocal(vec2u(input.position.xy),input.rank,max(camera.clip.x,localDepth),input.color.rgb,alpha);' : ''}
   let color = vec4f(input.color.rgb * alpha, alpha);

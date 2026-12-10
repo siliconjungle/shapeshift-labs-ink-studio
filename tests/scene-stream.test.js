@@ -150,6 +150,32 @@ test('coarse-first streams skip previews when the selected tier needs their resi
   } finally { stream.dispose(); }
 });
 
+test('pixel feedback prioritizes fine requests and preserves coarse coverage', async () => {
+  const loads = [];
+  const rows = ['prefetch-a', 'prefetch-b', 'hidden', 'few-pixels', 'many-pixels', 'selected']
+    .map((id, i) => chunk(id, 0, 4 - i * .3));
+  const stream = createSceneStream({ budgetBytes: 1080, maxSplats: 720, coarseFirst: true,
+    startsPerFrame: 12, concurrency: 1, query: () => rows,
+    load(row) { loads.push(row.chunk + '/' + row.level); return { count: row.splats }; } });
+  const input = { place: 'garden', camera };
+  const detail = () => drawn(stream)[0][1].filter(key => key.endsWith('/detail'));
+  try {
+    const empty = new Map();
+    stream.advance({ ...input, visibleDetail: empty });
+    await stream.ready();
+    assert.equal(drawn(stream)[0][1].length, 6);
+    assert.deepEqual(detail(), ['prefetch-a/detail', 'prefetch-b/detail']);
+    loads.length = 0;
+    stream.advance({ ...input, visibleDetail: new Map([['few-pixels', 1], ['many-pixels', 25]]), selected: ['selected'] });
+    await stream.ready();
+    assert.deepEqual(loads, ['selected/detail', 'many-pixels/detail', 'few-pixels/detail']);
+    assert(drawn(stream)[0][1].includes('hidden/base'));
+    stream.advance({ ...input, visibleDetail: empty });
+    assert.equal(detail().length, 5);
+    assert(drawn(stream)[0][1].includes('hidden/base'));
+  } finally { stream.dispose(); }
+});
+
 test('two views of one place share residency and each draw charges the frame budget', async () => {
   let loaded = 0;
   const row = chunk('visible-in-both', 0, -2);

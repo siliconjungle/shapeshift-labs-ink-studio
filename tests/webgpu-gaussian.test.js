@@ -64,8 +64,13 @@ test('WebGPU keeps a multi-tile Gaussian order deterministic after offscreen cul
   assert.equal(response.error, undefined, JSON.stringify(response.error));
   assert.equal(response.result.exceptionDetails, undefined, JSON.stringify(response.result.exceptionDetails));
   const { first, empty, rasterOnly, edge, small, repeated, alternate, split, filtered, pixelArea, exact, automatic, projected, local, trimmed, resident,
-    contours, merge, radix, opacityBounds, packed, tiles, preview, cloth, validation } = response.result.result.value;
+    contours, merge, radix, opacityBounds, packed, tiles, preview, feedback, cloth, validation } = response.result.result.value;
   assert.equal(validation, null);
+  assert.deepEqual(feedback.covered.map(([owner]) => owner), [0xffffffff]);
+  assert(feedback.covered[0][1] > 0);
+  assert.deepEqual(feedback.revealed.map(([owner]) => owner), [0]);
+  assert.equal(feedback.samePixels, true);
+  assert.equal(feedback.unsupported, null);
   assert.equal(cloth.first.profile.visible, 1);
   assert.deepEqual(cloth.first.pixel, cloth.reference.pixel);
   assert(cloth.first.pixel[2] > 245);
@@ -332,6 +337,23 @@ async function fixture({ createGaussianSplatRenderer, createGaussianContourResol
   preview.compensated = await capture(cameraTarget, false, 32, null,
     { ...motion, gaussianFilter: { footprint: 'compensated' } });
 
+  const hiddenRow = Float32Array.of(0, 0, 0, .9, .02, 0, 0, 0xff0000, .02, 0, .01, 0, 0, 0, 0, 0);
+  const coverRow = Float32Array.of(0, 0, .5, .99, .18, 0, 0, 0x0000ff, .18, 0, .01, 0, 0, 0, 0, 0);
+  const coverRows = new Float32Array(coverRow.length * 20);
+  for (let i = 0; i < 20; i++) coverRows.set(coverRow, i * coverRow.length);
+  const hidden = renderer.uploadChunk(hiddenRow, { order: 0 });
+  const cover = renderer.uploadChunk(coverRows, { order: 0xffffffff });
+  const probe = { visibilityFeedback: true };
+  const reference = await capture(cameraTarget, true, 32, [hidden, cover], {}, 32, true);
+  const covered = await capture(cameraTarget, true, 32, [hidden, cover], probe, 32, true);
+  const revealed = await capture(cameraTarget, true, 32, [hidden], probe);
+  const unsupported = await capture(cameraTarget, true, 32, [hidden, cover],
+    { ...probe, gaussianFilter: { footprint: 'compensated' } });
+  const feedback = { covered: [...await covered.profile.visibilityFeedback], revealed: [...await revealed.profile.visibilityFeedback],
+    samePixels: covered.pixel.every((v, i) => v === reference.pixel[i]), unsupported: await unsupported.profile.visibilityFeedback };
+  cover.dispose();
+  hidden.dispose();
+
   tiles.ellipseRows = [];
   for (const [angle, x, y, opacity] of [[.7, 0, 0, .88], [-.7, .67, -.54, .9], [.94, -.81, .54, .12], [-.9, -.76, -.41, .025]]) {
     const cos = Math.cos(angle), sin = Math.sin(angle), wide = 1.44, thin = .0016;
@@ -564,7 +586,7 @@ fn adaptPoint(point: Point, order: u32) -> Point {
   readback.destroy();
   image.destroy();
   return { first, empty, rasterOnly, edge, small, repeated, alternate, split, filtered, pixelArea, exact, automatic, projected, local, trimmed, resident,
-    contours, merge, radix, opacityBounds, packed, tiles, preview, cloth, validation: error ? error.message : null };
+    contours, merge, radix, opacityBounds, packed, tiles, preview, feedback, cloth, validation: error ? error.message : null };
 }
 
 async function checkMerge(device, code, mergeTile) {

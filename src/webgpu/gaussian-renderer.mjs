@@ -4,6 +4,7 @@ import { createSelectiveDraw, transparencySettings } from './selective-transpare
 import { makeCamera } from '../webgl/view.mjs';
 import { createRadixSorter, radixInputMinimum, radixVisibleMinimum } from './gaussian-radix.mjs';
 import { createGaussianTiles, gaussianTileSize } from './gaussian-tiles.mjs';
+import { createGaussianVisibility } from './gaussian-visibility.mjs';
 import { inspectPackedGaussianChunk } from '../gaussian-packed-chunk.mjs';
 import { sortTile, mergeTile, projectionShader, dispatchShader, sortingShader, mergeDepthShader,
   rasterShader, resolveShader } from './gaussian-shaders.mjs';
@@ -16,7 +17,7 @@ const drawBytes = 4 * wordBytes;
 export const gaussianChunkBytes = count => count * splatBytes + 4 * wordBytes;
 const dispatchBytes = 3 * wordBytes;
 const cameraBytes = 24 * wordBytes;
-const timestampBytes = 6 * 8;
+const timestampCountMax = 8;
 const previewSampleCount = 4;
 const emptyUpload = Object.freeze({ bytes: 0, cpuMs: 0 });
 const minRetainedSplats = 4096;
@@ -147,13 +148,13 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     device.createBuffer({ label, size, usage, mappedAtCreation });
   const camera = buffer('Gaussian camera', uniformBytes, usage.UNIFORM | usage.COPY_DST);
   const adapterUniforms = adapterBytes && buffer('Gaussian point adapter', adapterBytes, usage.UNIFORM | usage.COPY_DST);
-  const query = timed ? device.createQuerySet({ type: 'timestamp', count: contours ? 8 : 6 }) : null;
-  const resolved = timed ? buffer('Gaussian resolved timestamps', contours ? timestampBytes + 16 : timestampBytes,
+  const query = timed ? device.createQuerySet({ type: 'timestamp', count: timestampCountMax }) : null;
+  const resolved = timed ? buffer('Gaussian resolved timestamps', timestampCountMax * 8,
     usage.QUERY_RESOLVE | usage.COPY_SRC) : null;
   const uniform = new Float32Array(uniformBytes / wordBytes);
   const uniformWords = new Uint32Array(uniform.buffer);
   let scene, work, accumulation, tileRaster, disposed = false, cloudUpload = emptyUpload;
-  let previewTarget, previewPipeline;
+  let previewTarget, previewPipeline, visibilityProbe;
   const chunks = new Map(), atlases = new Map();
   let clothPipeline;
   const emptyAtlas=buffer('Empty Gaussian footprint atlas',(64*8+4)*4,usage.STORAGE);
@@ -534,7 +535,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     sort.end();
   }
 
-  async function readProfile(staging, report, selective, timestampCount) {
+  async function readProfile(staging, report, selective, timestampCount, sampledVisibility) {
     try {
       await staging.mapAsync(GPUMapMode.READ);
       const bytes = staging.getMappedRange();
@@ -546,7 +547,8 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
         const ms = at => Number(ticks[at + 1] - ticks[at]) / 1e6;
         gpuMs = { projectionCull: report.projectionReused ? 0 : ms(0),
           sorting: report.projectionReused || report.stochasticPreview ? 0 : ms(2), raster: ms(4) };
-        if (timestampCount === 8) {
+        if (sampledVisibility) gpuMs.chunkVisibility = ms(6);
+        else if (timestampCount === 8) {
           gpuMs.highRaster = ms(4);
           gpuMs.nativeRaster = ms(6);
           gpuMs.raster = Number(ticks[7] - ticks[4]) / 1e6;
@@ -808,8 +810,12 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
 
     }
 
+    const readVisibility = frame.visibilityFeedback && input > 0 && !ray && !local && !contour && !pointAdapter &&
+      !setting?.compensated && !setting?.pixelArea &&
+      (visibilityProbe ??= createGaussianVisibility(device, camera, artCamera, group))
+        .encode(encoder, workspace, atlas, width, height, timestamps(frame.profile, 6));
     let staging;
-    const timestampCount = timed ? (contour ? 8 : 6) : 0;
+    const timestampCount = timed ? (contour || readVisibility ? 8 : 6) : 0;
     if (frame.profile) {
       const offset = timestampCount * 8;
       staging = buffer('Gaussian profile readback', offset + wordBytes + (selective?.statBytes ?? 0), usage.COPY_DST | usage.MAP_READ);
@@ -829,11 +835,13 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     if (pointAdapter) for (const cloth of dirtyCloth) cloth.dirty = false;
     const report = { input, cloudUpload: { ...upload }, cameraUpload: cameraUpload ?? { ...emptyUpload },
       projectionReused, staticOrderReused,
-      workBytes: workspace.bytes + (workspace.split?.bytes ?? 0) + (tileRaster?.bytes ?? 0) + (previewTarget?.bytes ?? 0),
+      workBytes: workspace.bytes + (workspace.split?.bytes ?? 0) + (tileRaster?.bytes ?? 0) +
+        (previewTarget?.bytes ?? 0) + (visibilityProbe?.bytes ?? 0),
       ...(preview && { stochasticPreview: true }),
+      ...(frame.visibilityFeedback && { visibilityFeedback: readVisibility ? readVisibility() : Promise.resolve(null) }),
       ...(tiles && { tiledRaster: true, ...(paired && { pairedRaster: true }) }),
       ...(setting && { gaussianFilter: setting }), ...(local && { transparencyUniformBytes:64 }) };
-    return staging ? readProfile(staging, report, selective, timestampCount) : report;
+    return staging ? readProfile(staging, report, selective, timestampCount, Boolean(readVisibility)) : report;
   }
 
   function render(target, frame = {}) {
@@ -851,6 +859,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     for (const handle of atlases.keys()) handle.dispose();
     emptyAtlas.destroy();
     tileRaster?.dispose();
+    visibilityProbe?.dispose();
     work?.destroy();
     accumulation?.texture.destroy();
     previewTarget?.destroy();
@@ -860,5 +869,6 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     query?.destroy();
     resolved?.destroy();
   }
-  return Object.freeze({ setWorld, render, uploadChunk, uploadPackedChunk, updateChunk, uploadClothChunk, updateClothChunk, createFootprintAtlas, renderChunks, dispose, format, maxSplats, timestamps: timed });
+  return Object.freeze({ setWorld, render, uploadChunk, uploadPackedChunk, updateChunk, uploadClothChunk, updateClothChunk,
+    createFootprintAtlas, renderChunks, dispose, format, maxSplats, timestamps: timed, chunkVisibility: !pointAdapter });
 }
