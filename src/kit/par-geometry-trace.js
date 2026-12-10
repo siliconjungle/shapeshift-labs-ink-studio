@@ -17,13 +17,13 @@
 
   function sdfRender(source, { width = 128, height = 128, time = 0, camera, lights = [], bounds,
     color: tint = '#b88964', background = '#171e31', transparent = false, steps = 104, epsilon,
-    stepScale = .76, shades = 8, shadows = true } = {}) {
+    stepScale = .76, shades = 8, shadows = true, raySolver = 'march' } = {}) {
     const size = pixels(width, height, 524288), domain = sdfExtent(source, bounds);
     const radius = V.dist(domain.min, domain.max) / 2;
     epsilon ??= Math.min(.0012, radius / Math.max(width, height) * .28);
     if (!integer(steps, 4, 256) || !range(epsilon, 1e-9, radius * .25) || !range(stepScale, .001, 1) ||
         !integer(shades, 0, 256) || typeof transparent !== 'boolean' || typeof shadows !== 'boolean' ||
-        size * steps > 36e6) throw new RangeError('Signed-field render exceeds its settings or work budget');
+        !['march', 'intervals'].includes(raySolver) || size * steps > 36e6) throw new RangeError('Signed-field render exceeds its settings or work budget');
     const sample = sdfSampler(source, time), target = V.lerp(domain.min, domain.max, .5);
     const perspective = A.camera({ target, dist: Math.max(.6, radius * 3.7), yaw: .42, pitch: .25, ...camera });
     const view = CameraLens.frame({ cam: perspective, radius }, { t: time }, width, height);
@@ -43,7 +43,12 @@
 
     const sampled = P.geometry.sampledSDFTrace?.(source);
     const tiles = bounds === undefined && size >= 1024 ? sampled?.tileRanges(view,focal,width,height) : undefined;
-    let queries = 0, hits = 0, sampledRays = 0;
+    const intervalPlan = raySolver === 'intervals' ? P.geometry.csgIntervalTrace(source) : null;
+    // A ray can visit two endpoints per leaf. Bound that extra traversal
+    // separately from the legacy distance-query budget.
+    const intervals = intervalPlan && size * (2 + locals.length) * 2 * intervalPlan.leaves ** 2 <= 84e6
+      ? intervalPlan : null;
+    let queries = 0, hits = 0, sampledRays = 0, intervalRays = 0;
     function trace(origin, direction, start, end) {
       if (sampled && bounds === undefined) {
         sampledRays++;
@@ -55,6 +60,10 @@
       if (sampled) {
         sampledRays++;
         return sampled.trace(origin,direction,span[0],span[1]);
+      }
+      if (intervals) {
+        intervalRays++;
+        return intervals.firstHit(origin, direction, span[0], span[1]);
       }
       let distance = span[0];
       for (let step = 0; step < steps && distance <= span[1]; step++) {
@@ -118,7 +127,7 @@
     const frame = { w: width, h: height, rgb, ...(alpha && { alpha }), passes: {
       w: width, h: height, coverage, depth, normal, position, objectPosition: position, objectId, materialId, objects, materials
     } };
-    return { value: rasterFrame(frame), frame, report: { width, height, hits, queries, ...(sampled && { sampledRays }),
+    return { value: rasterFrame(frame), frame, report: { width, height, hits, queries, ...(sampled && { sampledRays }), ...(intervals && { intervalRays }),
       projection: view.ortho ? 'orthographic' : 'perspective', camera: P.conversions.fromCameraFrame(view, width, height) } };
   }
 

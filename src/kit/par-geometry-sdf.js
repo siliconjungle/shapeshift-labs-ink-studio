@@ -1,7 +1,7 @@
 /* Signed fields for native sculpt shapes, CSG, meshing and orthogonal sections. */
 (function (K) {
   const P = K.procedural, A = P.sceneGraph, T = P.transforms;
-  const { integer, range, vector, bounds, pixels, color, sliceAxes } = P.sceneGraphSupport;
+  const { integer, range, vector, bounds, pixels, color, sliceAxes, csgIntervals } = P.sceneGraphSupport;
 
   const metadata = new WeakMap();
   const latticeGrids = new WeakMap(), nativeGrids = new WeakMap();
@@ -17,11 +17,12 @@
     return value;
   }
 
-  function field(sample, extent, { read, work = 1, objects = [], materials = [] } = {}, compile) {
+  function field(sample, extent, { read, work = 1, objects = [], materials = [], intervals } = {}, compile) {
     if (work > 4096) throw new RangeError('Signed field exceeds its composition budget');
     const box = P.data.freeze(bounds(extent));
     metadata.set(sample, P.data.freeze({ read, work, objects, materials, compile }));
-    return Object.freeze(Object.assign(sample, { bounds: box }));
+    const source = Object.freeze(Object.assign(sample, { bounds: box }));
+    return csgIntervals.remember(source, intervals);
   }
 
   function extent(source, override) {
@@ -217,7 +218,7 @@
     const withoutReader = read ? () => apply(emptyTags) : () => fixed;
     const tagged = reader => reader ? (x, y, z, time) => apply(reader(x, y, z, time)) : withoutReader;
     return field((x, y, z, time) => scalar(sample(x, y, z, time)), extent(source), {
-      read: tagged(read), work: work + 1, objects: objectId ? [objectId] : objects, materials: materialId ? [materialId] : materials
+      read: tagged(read), work: work + 1, intervals: csgIntervals.definition(source), objects: objectId ? [objectId] : objects, materials: materialId ? [materialId] : materials
     }, compile && ((x, y, z, radius, time, batched) => {
       const plan = compile(x, y, z, radius, time, batched);
       return { ...plan, read: tagged(plan.read) };
@@ -254,7 +255,8 @@
     const batch = (p, count, out) => {
       for (let i = 0; i < count; i++) out[i] = scalar(sd(p[i], p[batchSize+i], p[2*batchSize+i]));
     };
-    const solid = field(sd, b, undefined, (x, y, z, radius, _time, batched) => {
+    const intervals = kind === 'torus' ? undefined : { kind, radius, half: dimensions, round, height: length / 2, leaves: 1 };
+    const solid = field(sd, b, { intervals }, (x, y, z, radius, _time, batched) => {
       const distance = sd(x, y, z);
       // Native primitives are 1-Lipschitz. Pad the radius for arithmetic
       // at brick boundaries and accumulated affine roundoff.
@@ -276,8 +278,10 @@
         inverse[3] * a + inverse[4] * b + inverse[5] * c, inverse[6] * a + inverse[7] * b + inverse[8] * c, time);
     };
     const toLocal = local((x, y, z) => [x, y, z]);
+    const child = csgIntervals.definition(source);
+    const intervals = child && { child, pose, leaves: child.leaves };
     return field(local((x, y, z, time) => scalar(sample(x, y, z, time)) * scale), T.bounds(pose, domain),
-      { read: read && local(read), work: work + 1, objects, materials }, compile && ((x, y, z, radius, time, batched) => {
+      { read: read && local(read), work: work + 1, objects, materials, intervals }, compile && ((x, y, z, radius, time, batched) => {
         const [a, b, c] = toLocal(x, y, z);
         const reach = (radius + 1e-12 * Math.max(1, Math.abs(x), Math.abs(y), Math.abs(z))) / scale;
         const plan = compile(a, b, c, reach, time, batched);
@@ -323,8 +327,10 @@
     const definitions = sources.map(info), body = subtract ? definitions[0] : undefined;
     const work = definitions.reduce((sum, item) => sum + item.work, 1);
     const { sample, read } = foldOperands(sources.map(evaluate), definitions, union, body);
+    const children = sources.map(csgIntervals.definition);
+    const intervals = children.every(Boolean) && { operation, children, leaves: children.reduce((n, child) => n + child.leaves, 0) };
     return field(sample, bound, {
-      work, read,
+      work, read, intervals,
       objects: (subtract ? definitions.slice(0, 1) : definitions).flatMap(item => item.objects),
       materials: definitions.flatMap(item => item.materials)
     }, definitions.every(item => item.compile) ? (x, y, z, radius, time, batched) => {
@@ -460,7 +466,7 @@
   function boundSDF(source, domain) {
     if (!P.graphTypes.validator('field')(source)) throw new TypeError('Bounds need a signed field');
     const sample = evaluate(source), { work, compile, ...tags } = info(source);
-    return field((x, y, z, time) => scalar(sample(x, y, z, time)), domain, { ...tags, work: work + 1 }, compile);
+    return field((x, y, z, time) => scalar(sample(x, y, z, time)), domain, { ...tags, work: work + 1, intervals: csgIntervals.definition(source) }, compile);
   }
 
   Object.assign(A, { shape, boundSDF, transformSDF, combineSDF: combine, sdfMesh, facetedSDF, sdfSlices: slices,
