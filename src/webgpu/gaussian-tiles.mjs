@@ -8,7 +8,7 @@ const batchSize = 32;
 const rasterWidth = gaussianTileSize / 2;
 const rasterHeight = gaussianTileSize;
 
-const common = /* wgsl */ `
+const settingsSource = /* wgsl */ `
 struct Settings {
   grid: vec2u,
   size: vec2u,
@@ -18,6 +18,9 @@ struct Settings {
   padding: u32,
   background: vec4f,
 }
+`;
+
+const common = settingsSource + /* wgsl */ `
 struct Ellipse {
   center: vec2f,
   axisX: vec2f,
@@ -31,12 +34,27 @@ struct Ellipse {
 @group(0) @binding(3) var<storage, read> draw: array<u32,4>;
 `;
 
-const clearShader = /* wgsl */ `
-@group(0) @binding(0) var<storage, read_write> masks: array<vec4u>;
+const clearShader = settingsSource + /* wgsl */ `
+@group(0) @binding(0) var<uniform> settings: Settings;
+@group(0) @binding(1) var<storage, read_write> masks: array<u32>;
+
 @compute @workgroup_size(${binLanes})
-fn main(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) groups: vec3u) {
-  for (var word = id.x; word < arrayLength(&masks); word += groups.x * ${binLanes}u) {
-    masks[word] = vec4u(0u);
+fn main(@builtin(workgroup_id) tile: vec3u, @builtin(local_invocation_index) lane: u32) {
+  let start = (tile.y * settings.grid.x + tile.x) * settings.stride;
+  for (var i = lane; i < settings.topWords; i += ${binLanes}u) {
+    masks[start + i] = 0u;
+  }
+  for (var middle = lane; middle < settings.middleWords; middle += ${binLanes}u) {
+    let parent = start + settings.topWords + middle;
+    var occupied = masks[parent];
+    if (occupied == 0u) { continue; }
+    masks[parent] = 0u;
+    // The binning pass sets a parent bit for every fine word it writes.
+    let children = start + settings.topWords + settings.middleWords + middle * 32u;
+    while (occupied != 0u) {
+      masks[children + firstTrailingBit(occupied)] = 0u;
+      occupied &= occupied - 1u;
+    }
   }
 }
 `;
@@ -302,7 +320,7 @@ export function createGaussianTiles(device, resolve, group) {
   const maskLimit = Math.min(device.limits.maxStorageBufferBindingSize, device.limits.maxBufferSize, 64 * 1024 ** 2);
   const compute = (label, code) => device.createComputePipeline({ label, layout: 'auto',
     compute: { module: device.createShaderModule({ label, code }), entryPoint: 'main' } });
-  const clear = compute('Clear Gaussian tile masks', clearShader);
+  const clear = compute('Clear occupied Gaussian tile mask words', clearShader);
   const bin = compute('Bin depth-ordered Gaussian splats', binShader);
   const raster = compute('Composite front-to-back Gaussian tiles', rasterShader(false));
   let pairedRaster;
@@ -334,9 +352,9 @@ export function createGaussianTiles(device, resolve, group) {
         const view = { binding: 5, resource: color.createView() };
         const buffers = [settings, work.ellipses, work.keys, work.draw, masks];
         current = { work, width, height, cols, rows, fineWords, middleWords, topWords, stride, masks, color,
-          clear: group(clear, masks), bin: group(bin, ...buffers), raster: group(raster, ...buffers, view),
+          clear: group(clear, settings, masks), bin: group(bin, ...buffers), raster: group(raster, ...buffers, view),
           resolve: group(resolve, { binding: 0, resource: view.resource }),
-          clearGroups: Math.min(gridLimit, Math.ceil(bytes / (16 * binLanes))), bytes: bytes + width * height * 8,
+          bytes: bytes + width * height * 8,
           ready: false };
         return current;
       } catch (error) {
@@ -354,7 +372,7 @@ export function createGaussianTiles(device, resolve, group) {
       const pass = encoder.beginComputePass({ label: 'Clear and bin Gaussian splats by screen tile', ...timing });
       pass.setPipeline(clear);
       pass.setBindGroup(0, tile.clear);
-      pass.dispatchWorkgroups(tile.clearGroups);
+      pass.dispatchWorkgroups(tile.cols, tile.rows);
       pass.setPipeline(bin);
       pass.setBindGroup(0, tile.bin);
       pass.dispatchWorkgroups(Math.ceil(input / binLanes));

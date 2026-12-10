@@ -208,7 +208,8 @@ tiles and walks the existing depth order from front to back. Two 8×16
 workgroups share each tile's bin. Each pixel stops when its remaining
 transmittance is at most 1/1024, and each half stops when all its pixels
 finish. A stationary view can reuse the bins while changing the background
-or the output texture.
+or the output texture. When rebinning, the renderer clears the previously
+occupied mask words using their parent bits.
 
 Use `gaussianRaster: 'tiles-paired'` to let each lane composite two adjacent
 pixels from the same splat batch. Each pixel still has independent coverage,
