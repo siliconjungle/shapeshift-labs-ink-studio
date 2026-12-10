@@ -632,7 +632,8 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
       (format === 'rgba8unorm' || format === 'bgra8unorm');
     const preview = wantsPreview ? previewResources(width, height) : null;
     const paired = rasterMode === 'tiles-paired';
-    const tiled = rasterMode === 'tiles' || paired;
+    const row = rasterMode === 'tiles-row';
+    const tiled = rasterMode === 'tiles' || paired || row;
     const tiles = !preview && tiled && canTile && input > 0 && !ray && !local && !contour && !setting?.compensated && !setting?.pixelArea &&
       atlas === emptyAtlas && background.every(channel => channel >= 0 && channel <= 1) &&
       (tileRaster ??= createGaussianTiles(device, resolve, group)).prepare(workspace, input, width, height);
@@ -752,7 +753,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
         binned = tiles.ready = true;
       }
       tileRaster.draw(encoder, tiles, output, binned ? {} : timestamps(frame.profile, 4, null),
-        timestamps(frame.profile, null, 5), paired);
+        timestamps(frame.profile, null, 5), row ? 4 : paired ? 2 : 1);
     } else if (selective) {
       const rasterTimes = frame.profile && query ? {timestampWrites:{querySet:query,beginningOfPassWriteIndex:4}} : {};
       const finishTimes = frame.profile && query ? {timestampWrites:{querySet:query,endOfPassWriteIndex:5}} : {};
@@ -839,7 +840,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
         (previewTarget?.bytes ?? 0) + (visibilityProbe?.bytes ?? 0),
       ...(preview && { stochasticPreview: true }),
       ...(frame.visibilityFeedback && { visibilityFeedback: readVisibility ? readVisibility() : Promise.resolve(null) }),
-      ...(tiles && { tiledRaster: true, ...(paired && { pairedRaster: true }) }),
+      ...(tiles && { tiledRaster: true, ...(paired && { pairedRaster: true }), ...(row && { rowRaster: true }) }),
       ...(setting && { gaussianFilter: setting }), ...(local && { transparencyUniformBytes:64 }) };
     return staging ? readProfile(staging, report, selective, timestampCount, Boolean(readVisibility)) : report;
   }

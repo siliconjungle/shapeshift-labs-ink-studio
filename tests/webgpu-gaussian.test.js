@@ -148,6 +148,14 @@ test('WebGPU keeps a multi-tile Gaussian order deterministic after offscreen cul
   assert.deepEqual(tiles.pairedEmpty.pixel, [32, 64, 128, 255]);
   assert.equal(tiles.pairedFallback.profile.pairedRaster, undefined);
   assert.equal(tiles.pairedFallback.profile.tiledRaster, undefined);
+  assert.equal(tiles.row.profile.rowRaster, true);
+  assert.equal(tiles.row.profile.projectionReused, true);
+  assert.equal(tiles.row.samePixels, true);
+  assert.equal(tiles.rowEmpty.profile.rowRaster, true);
+  assert.equal(tiles.rowEmpty.profile.visible, 0);
+  assert.deepEqual(tiles.rowEmpty.pixel, [32, 64, 128, 255]);
+  assert.equal(tiles.rowFallback.profile.rowRaster, undefined);
+  assert.equal(tiles.rowFallback.profile.tiledRaster, undefined);
   for (const { reference, tiled, paintedPixels, maxDelta } of tiles.ellipseRows) {
     assert.equal(reference.visible, 1);
     assert.equal(tiled.visible, 1);
@@ -327,9 +335,17 @@ async function fixture({ createGaussianSplatRenderer, createGaussianContourResol
   const pairedTileFrame = await capture(cameraTarget, false, 32, null, pairedOptions, 32, true);
   tiles.paired = { profile: pairedTileFrame.profile,
     samePixels: pairedTileFrame.pixel.every((v, i) => v === normalTileFrame.pixel[i]) };
+  const rowOptions = { gaussianRaster: 'tiles-row' };
+  const rowTileFrame = await capture(cameraTarget, false, 32, null, rowOptions, 32, true);
+  tiles.row = { profile: rowTileFrame.profile,
+    samePixels: rowTileFrame.pixel.every((channel, i) => channel === normalTileFrame.pixel[i]) };
   tiles.pairedEmpty = await capture(offscreen, false, 64, null, { ...edgeTiles, ...pairedOptions }, 64);
   tiles.pairedFallback = await capture(cameraTarget, false, 32, null,
     { ...pairedOptions, gaussianFilter: { footprint: 'compensated' } });
+
+  tiles.rowEmpty = await capture(offscreen, false, 64, null, { ...edgeTiles, ...rowOptions }, 64);
+  tiles.rowFallback = await capture(cameraTarget, false, 32, null,
+    { ...rowOptions, gaussianFilter: { footprint: 'compensated' } });
 
   const motion = { ...tileOptions, gaussianPreview: 'stochastic', navigating: true };
   const preview = {};
