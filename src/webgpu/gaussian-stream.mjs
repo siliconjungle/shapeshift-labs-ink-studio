@@ -3,6 +3,19 @@ import { decodeGaussianChunkPayload, gaussianRecordBytes, gaussianRecordFloats, 
 import { gaussianChunkBytes } from './gaussian-renderer.mjs';
 import { createGaussianChunkInterest } from './gaussian-interest.mjs';
 
+const noObservations = new Map();
+const visibilityInterval = 8;
+
+function nearbyCamera(a, b) {
+  if (!a || a.ortho !== b.ortho || a.pixelHeight !== b.pixelHeight || a.aspect !== b.aspect ||
+      a.near !== b.near || a.far !== b.far ||
+      Math.abs(a.tangent - b.tangent) > .02 * a.tangent) return false;
+  const distance = Math.hypot(...a.eye.map((value, i) => value - b.eye[i]));
+  const facing = (first, second) => first[0] * second[0] + first[1] * second[1] + first[2] * second[2];
+  return distance <= (a.ortho ? .04 * a.tangent : .15) &&
+    facing(a.back, b.back) >= .9995 && facing(a.right, b.right) >= .9995;
+}
+
 async function readPayload(response, size, signal) {
   signal.throwIfAborted();
   const reader = response.body?.getReader();
@@ -32,7 +45,7 @@ async function readPayload(response, size, signal) {
 export function createGaussianChunkStream(renderer, toolkit, manifest, {
   url, fetch: fetchFile = globalThis.fetch, budgetBytes, maxSplats, layers,
   projectedError = {}, guardPixels = 12, startsPerFrame, concurrency, uploadBytesPerFrame, decodedCacheBytes = 0,
-  coarseFirst = false
+  coarseFirst = false, visibilityRefinement = false
 } = {}) {
   const kit = toolkit?.KIT ?? toolkit;
   const createSceneStream = kit?.procedural?.chunks?.createSceneStream ?? toolkit?.procedural?.chunks?.createSceneStream;
@@ -43,6 +56,7 @@ export function createGaussianChunkStream(renderer, toolkit, manifest, {
   if (!Number.isSafeInteger(decodedCacheBytes) || decodedCacheBytes < 0 ||
       uploadBytesPerFrame !== undefined && (!Number.isSafeInteger(uploadBytesPerFrame) || uploadBytesPerFrame < 1))
     throw new RangeError('Gaussian streaming needs valid decoded cache and per-frame upload byte budgets');
+  if (typeof visibilityRefinement !== 'boolean') throw new TypeError('visibilityRefinement must be a boolean');
   const base = new URL('.', url);
   const footprintAPI = kit?.splatFootprints ?? toolkit?.splatFootprints;
   const bakeCache = kit?.authoring?.bakeCache ?? toolkit?.authoring?.bakeCache;
@@ -55,6 +69,8 @@ export function createGaussianChunkStream(renderer, toolkit, manifest, {
   let cameraWorld, atlas, atlasKey, definitions = new Map(), nextOrder = 0, disposed = false;
   let uploads = { bytes: 0, cpuMs: 0, chunks: 0 }, loads = 0, evictions = 0;
   let payloadBytes = 0, decodeCpuMs = 0;
+  const visibilityEnabled = visibilityRefinement && renderer.chunkVisibility === true;
+  let observation, lastProbe, pendingProbe = false, manifestEpoch = 0, renderedFrames = 0;
 
   function updateManifest(next) {
     if (disposed) throw new Error('Gaussian stream is disposed');
@@ -102,6 +118,8 @@ export function createGaussianChunkStream(renderer, toolkit, manifest, {
     nextOrder = orderCursor;
     interest.replace(currentRows);
     cameraWorld = next.world;
+    observation = lastProbe = undefined;
+    manifestEpoch++;
   }
 
   function upload(input, data, splats, fetchedBytes, decodeTime) {
@@ -153,7 +171,8 @@ export function createGaussianChunkStream(renderer, toolkit, manifest, {
   }
 
   const planner = createSceneStream({
-    budgetBytes, maxSplats, projectedError, layers, guardPixels, startsPerFrame, concurrency, coarseFirst, maxPortals: 0,
+    budgetBytes, maxSplats, projectedError, layers, guardPixels, startsPerFrame, concurrency,
+    coarseFirst: coarseFirst || visibilityEnabled, maxPortals: 0,
     maxCandidates: 65536,
     query: (_view, planes, guard) => interest.query(planes, guard),
     async load({ input, splats, revision }, { signal }) {
@@ -198,15 +217,44 @@ export function createGaussianChunkStream(renderer, toolkit, manifest, {
   function render(target, { selected, ...frame } = {}) {
     const viewTarget = frame.nativeColor ?? target;
     const { snapshot, camera } = captureStreamingCamera(cameraWorld, frame, viewTarget.width, viewTarget.height);
-    const scene = planner.advance({ place: 'cloud', camera, selected });
+    renderedFrames++;
+    const profile = visibilityEnabled ? JSON.stringify([frame.gaussianFilter ?? cameraWorld.look?.gaussianFilter,
+      frame.splatOrder ?? cameraWorld.look?.splatOrder, Boolean(frame.nativeColor)]) : undefined;
+    const sameView = observation && observation.profile === profile && nearbyCamera(observation.camera, camera);
+    const visibleDetail = visibilityEnabled && !(sameView && observation.visible === null)
+      ? (sameView && observation.visible) || noObservations : undefined;
+    const scene = planner.advance({ place: 'cloud', camera, selected, visibleDetail });
     scheduleUploads();
     const entries = scene.views[0].entries;
-    const next = renderer.renderChunks(target, cameraWorld, entries.map(row => row.value),
-      { ...frame, cameraSnapshot: snapshot, ...(atlas && { footprintAtlas: atlas }) }, uploads);
+    const handles = entries.map(row => row.value);
+    const requestProbe = visibilityEnabled && !pendingProbe &&
+      entries.some(row => definitions.get(row.chunk)?.levels.at(-1)?.id !== row.level) &&
+      (!lastProbe || renderedFrames - lastProbe.frame >= visibilityInterval &&
+        (lastProbe.profile !== profile || !nearbyCamera(lastProbe.camera, camera) ||
+          handles.length !== lastProbe.handles.length || handles.some((handle, i) => handle !== lastProbe.handles[i])));
+    const next = renderer.renderChunks(target, cameraWorld, handles,
+      { ...frame, cameraSnapshot: snapshot, ...(atlas && { footprintAtlas: atlas }),
+        ...(requestProbe && { visibilityFeedback: true }) }, uploads);
+    if (requestProbe) {
+      lastProbe = { camera, profile, handles, frame: renderedFrames };
+      pendingProbe = true;
+      const epoch = manifestEpoch;
+      Promise.resolve(next).then(report => report.visibilityFeedback).catch(() => null).then(coverage => {
+        pendingProbe = false;
+        if (disposed || manifestEpoch !== epoch) return;
+        const visible = coverage ? new Map() : null;
+        if (visible) for (const row of entries) {
+          const pixels = coverage.get(row.value.order);
+          if (pixels) visible.set(row.chunk, pixels);
+        }
+        observation = { camera, profile, visible };
+      });
+    }
     uploads = { bytes: 0, cpuMs: 0, chunks: 0 };
     const failures = planner.failures();
     const stream = { ...planner.stats(), loads, evictions, ...scene.budget, failures, payloadBytes, decodeCpuMs,
       interestChanges: interest.changes(),
+      ...(visibilityEnabled && { visibilityRefinement: { pending: pendingProbe, observed: sameView ? observation.visible?.size ?? null : null } }),
       ...(cache && { decodedCache: cache.stats() }),
       ...(uploadBytesPerFrame !== undefined && { uploadBytesPerFrame, queuedUploads: waiting.size }),
       ...(atlas && { footprintBytes: atlas.bytes }),

@@ -434,6 +434,23 @@ requests it directly. The stream refines when the selected tier is
 resident, and `ready()` waits for those selected tiers. The extra preview
 requests can increase the time to full detail.
 
+Set `visibilityRefinement: true` for scenes with substantial occlusion
+where coarse tiers give acceptable coverage. It enables coarse-first
+loading and samples chunk contributions in a small, asynchronous GPU
+pass. The stream prioritizes projected-error refinements by sampled
+coverage. Selected chunks still refine, and up to two nearby unsampled
+chunks can prefetch detail. A camera change can reveal coarse detail
+before the fine tier arrives. Thin or faint contributions can also
+remain coarse if the probe misses them. Ray projection, selective
+transparency, contour grids and compensated or pixel-area filters use
+the regular projected-error policy.
+
+While streaming, keep rendering so new samples can schedule refinements.
+`ready()` waits for the tiers requested by the latest plan.
+`stream.visibilityRefinement` reports the probe status and number of
+observed chunk IDs. When the device supports GPU timing,
+`gpuMs.chunkVisibility` measures the probe's raster pass on sampled frames.
+
 Set `uploadBytesPerFrame` to spread uploads from completed loads across
 renders. One oversized chunk can upload alone so it always makes progress.
 Keep rendering while waiting for `ready()` with this option enabled.
