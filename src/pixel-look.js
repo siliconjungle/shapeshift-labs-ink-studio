@@ -732,14 +732,17 @@ const PixelLook = (() => {
   }
   const glsl = `
 #ifdef INK_PALETTE_LOOKUP
+#ifndef INK_PALETTE_LOOKUP_TEXTURE
 uniform highp usampler2D u_pixelPaletteLookup;
+#define INK_PALETTE_LOOKUP_TEXTURE u_pixelPaletteLookup
+#endif
 uniform bool u_usePixelPaletteLookup;
 #endif
 int pixelNearest(vec3 c, bool solid) {
 #ifdef INK_PALETTE_LOOKUP
   if (u_usePixelPaletteLookup && all(greaterThanEqual(c, vec3(0.0))) && all(lessThanEqual(c, vec3(1.0)))) {
     ivec3 cell = min(ivec3(c * 32.0), ivec3(31));
-    uvec4 ids = texelFetch(u_pixelPaletteLookup,
+    uvec4 ids = texelFetch(INK_PALETTE_LOOKUP_TEXTURE,
       ivec2(cell.x + 32 * (cell.y & 7), cell.y / 8 + 4 * cell.z + (solid ? 128 : 0)), 0);
     if (ids.x != 255u) {
       if (ids.y == 255u) return int(ids.x);
