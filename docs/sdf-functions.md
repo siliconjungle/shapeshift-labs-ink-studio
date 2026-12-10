@@ -36,7 +36,9 @@ rays and silhouettes.
 Shadow rays are skipped when the renderer can resolve the same shade with
 or without those shadows. This includes a single sun whose two lighting
 outcomes stay in one shade bin, or ambient light that already reaches the
-brightest bin before any local lights contribute.
+brightest bin before any local lights contribute. Renders using two to four
+shades also check the combined colour range of visible and blocked lights
+before tracing their shadows.
 
 ## Demo
 

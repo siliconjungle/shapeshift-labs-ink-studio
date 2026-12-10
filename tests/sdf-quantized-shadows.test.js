@@ -34,3 +34,14 @@ test('saturated ambient lighting makes shadows irrelevant with coloured local li
   const continuous = render({ shades: 0, lights });
   assert(continuous.report.queries > reference.report.queries);
 });
+
+test('coarse ink shades bound the combined range of multiple lights', () => {
+  const warm = A.light('point', { id: 'warm', at: [-.6, 0, 1.5], color: '#ffaa60', intensity: .04 });
+  const cool = A.light('point', { id: 'cool', at: [.6, .3, 1.5], color: '#337bff', intensity: .03 });
+  const options = { shades: 3, lights: [sun(.25, .20), warm, cool] };
+  const skipped = render(options), reference = render({ ...options, shadows: false });
+  assert.equal(skipped.report.queries, reference.report.queries);
+  assert.deepEqual(skipped.value.data, reference.value.data);
+  const edge = render({ ...options, lights: [sun(.25, .5), warm, cool] });
+  assert(edge.report.queries > reference.report.queries);
+});
