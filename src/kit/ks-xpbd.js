@@ -557,6 +557,10 @@
           NRM[q + 2] = z / length;
         }
       }
+      // A renderer with a fixed binding can consume the grid while the stage keeps
+      // the exact centers needed by its CPU depth sorter.
+      const gridOnly = !o.tear && !strokes.length && !st.painters?.length &&
+        st.poseClothGrid?.(sys, X, start, NRM);
       for (let m = 0; m < dabs.length; m++) {
         const { i, j, corner: n00, weights, own, colors: cols } = dabs[m];
         const n10 = n00 + 3, n01 = n00 + across, n11 = n01 + 3;
@@ -593,6 +597,12 @@
             w01 /= ws;
             w11 /= ws;
           }
+        }
+        if (gridOnly) {
+          const row = (first + m) * 16;
+          for (let q = 0; q < 3; q++)
+            st.D[row + q] = X[c00 + q] * w00 + X[c10 + q] * w10 + X[c01 + q] * w01 + X[c11 + q] * w11;
+          continue;
         }
         for (let q = 0; q < 3; q++)
           normal[q] = NRM[n00 + q] * w00 + NRM[n10 + q] * w10 + NRM[n01 + q] * w01 + NRM[n11 + q] * w11;
@@ -647,6 +657,12 @@
       independentCloth: !o.sim,
       count: dabs.length,
       restPose: () => Float32Array.from(rest.flat()),
+      splatBinding() {
+        if (o.tear) throw new Error('A fixed cloth splat binding needs a panel without tearing');
+        return { nu, nv, radius: R, thickness: thin, sun: sun.slice(), ambient: amb, sunGain: k,
+          dabs: dabs.map(({ corner, weights, colors }) =>
+            ({ corner: corner / 3, weights: weights.slice(), colors: colors.slice() })) };
+      },
       bindStroke(source, appearance) {
         const stroke = { ...source, kind: 'surface', chart: strokeChart(i => rest[i]) };
         const binding = K.curveSplats.bind(B, stroke, K.curveSplats.drivers.chart(context => context.chart), appearance);
