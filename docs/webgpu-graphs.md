@@ -227,6 +227,21 @@ Custom footprints, point adapters, ray projection, selective transparency,
 compensated filtering, contours, and frames beyond the tile workspace budget
 use their existing raster paths.
 
+### Preview Gaussian clouds during navigation
+
+Set `gaussianPreview: 'stochastic'` on the frame or in `world.look` and pass
+`navigating: true` while the camera moves. The preview skips depth sorting and
+uses four depth-tested samples per pixel. It can show visible grain, particularly
+on close or translucent subjects. Pass `navigating: false` or omit it on the
+next draw to restore the frame's regular sorted renderer.
+
+The preview supports affine coverage on RGBA8 and BGRA8 unorm targets.
+Ray projection, selective transparency, custom point adapters, contour
+targets, compensated filtering and pixel-area filtering use their regular
+paths. Profile frames report `stochasticPreview: true` when the preview ran.
+Try it on the orbit slider in [the WebGPU reef demo](../examples/gaussian-gpu/)
+with `?preview=stochastic`.
+
 ### Share projection for Colored Contours
 
 Create the renderer with `{ contours: true }`. Supply a double-resolution
