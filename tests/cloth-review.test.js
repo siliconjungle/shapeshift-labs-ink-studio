@@ -126,3 +126,41 @@ test('compressed clips preserve anchored and wide-range lanes, interpolate, and 
   await assert.rejects(review.open({ ...encoded, data: 'bad!' }), /compressed cloth clip/);
   await assert.rejects(review.open({ ...encoded, frameCount: 999999 }), /sample budget/);
 });
+
+test('fixed cloth bindings keep the same depth-sort centers when a renderer takes the grid', () => {
+  const builder = lib.makeBuilder(8);
+  const panel = K.cloth(builder, { nu: 3, nv: 4, dabs: 2 });
+  const stage = K.stage(builder.finish({}));
+  const pose = panel.restPose();
+  pose[pose.length - 1] = .6;
+  panel.drawPose(stage, pose);
+  const reference = stage.D.slice();
+  const binding = panel.splatBinding();
+  assert.equal(binding.dabs.length, panel.count);
+  assert.deepEqual([binding.nu, binding.nv], [3, 4]);
+  stage.D.fill(0);
+  stage.rows.fill(0);
+  let captured = false;
+  stage.poseClothGrid = (source, xyz, offset, normals) => {
+    assert.equal(source, panel);
+    assert.equal(xyz, pose);
+    assert.equal(offset, 0);
+    assert.equal(normals.length, pose.length);
+    captured = true;
+    return true;
+  };
+  panel.drawPose(stage, pose);
+  assert(captured);
+  assert(!stage.rows.some(Boolean));
+  for (let row = 0; row < panel.count; row++) {
+    const start = (panel.first + row) * 16;
+    assert.deepEqual(stage.D.slice(start, start + 3), reference.slice(start, start + 3));
+    assert.equal(stage.D[start + 4], 0);
+  }
+
+  delete stage.poseClothGrid;
+  stage.D.set(reference);
+  panel.drawPose(stage, pose);
+  assert.deepEqual(stage.D, reference);
+  assert.throws(() => K.cloth(lib.makeBuilder(8), { nu: 2, nv: 2, tear: 1.4 }).splatBinding(), /without tearing/);
+});

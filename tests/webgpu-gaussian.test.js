@@ -64,8 +64,18 @@ test('WebGPU keeps a multi-tile Gaussian order deterministic after offscreen cul
   assert.equal(response.error, undefined, JSON.stringify(response.error));
   assert.equal(response.result.exceptionDetails, undefined, JSON.stringify(response.result.exceptionDetails));
   const { first, empty, rasterOnly, edge, small, repeated, alternate, split, filtered, pixelArea, exact, automatic, projected, local, trimmed, resident,
-    contours, merge, radix, opacityBounds, packed, tiles, validation } = response.result.result.value;
+    contours, merge, radix, opacityBounds, packed, tiles, cloth, validation } = response.result.result.value;
   assert.equal(validation, null);
+  assert.equal(cloth.first.profile.visible, 1);
+  assert.deepEqual(cloth.first.pixel, cloth.reference.pixel);
+  assert(cloth.first.pixel[2] > 245);
+  assert.equal(cloth.cached.profile.projectionReused, true);
+  assert.equal(cloth.upload, 48);
+  assert.equal(cloth.hidden.profile.projectionReused, false);
+  assert.equal(cloth.hidden.profile.visible, 0);
+  assert.deepEqual(cloth.restored.pixel, cloth.reference.pixel);
+  assert.equal(cloth.invalid, true);
+  assert.equal(cloth.disposed, true);
   assert.equal(first.profile.visible, 692);
   assert.equal(first.profile.sortCapacity, 1024);
   assert.equal(first.profile.culled, 3);
@@ -228,6 +238,25 @@ async function fixture({ createGaussianSplatRenderer, createGaussianContourResol
     return { profile, pixel };
   }
   const cameraTarget = [0, 0, 0];
+  const pose = Float32Array.of(-.5,-.5,0, .5,-.5,0, -.5,.5,0, .5,.5,0);
+  const panel = { splatBinding: () => ({ nu:2, nv:2, radius:.24, thickness:.05, sun:[0,0,1], ambient:0, sunGain:1,
+    dabs:[{ corner:0, weights:[.25,.25,.25,.25], colors:[0xff,0xff0000] }] }) };
+  const binding = renderer.uploadClothChunk(panel, pose, { order:1 });
+  const referenceRows = Float32Array.of(0,0,0,3, .24**2,0,0,0xff0000, .24**2,0,.05**2,16, 0,0,0,0);
+  const referenceChunk = renderer.uploadChunk(referenceRows, { order:1, transient:true });
+  const cloth = { reference: await capture(cameraTarget,true,32,[referenceChunk]) };
+  cloth.first = await capture(cameraTarget,true,32,[binding]);
+  cloth.cached = await capture(cameraTarget,true,32,[binding]);
+  cloth.upload = renderer.updateClothChunk(binding, pose.map((v,i)=>i%3 === 0 ? v+40 : v));
+  cloth.hidden = await capture(cameraTarget,true,32,[binding]);
+  try { renderer.updateClothChunk(binding, Float32Array.of(NaN)); }
+  catch (error) { cloth.invalid = error instanceof TypeError; }
+  renderer.updateClothChunk(binding, pose);
+  cloth.restored = await capture(cameraTarget,true,32,[binding]);
+  binding.dispose();
+  referenceChunk.dispose();
+  try { renderer.updateClothChunk(binding, pose); }
+  catch (error) { cloth.disposed = error instanceof TypeError; }
   const first = await capture(cameraTarget);
   const offscreen = [40, 0, 0];
   const empty = await capture(offscreen);
@@ -461,7 +490,7 @@ fn adaptPoint(point: Point, order: u32) -> Point {
   readback.destroy();
   image.destroy();
   return { first, empty, rasterOnly, edge, small, repeated, alternate, split, filtered, pixelArea, exact, automatic, projected, local, trimmed, resident,
-    contours, merge, radix, opacityBounds, packed, tiles, validation: error ? error.message : null };
+    contours, merge, radix, opacityBounds, packed, tiles, cloth, validation: error ? error.message : null };
 }
 
 async function checkMerge(device, code, mergeTile) {

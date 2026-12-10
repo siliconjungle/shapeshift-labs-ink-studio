@@ -1,3 +1,4 @@
+import { createGaussianCloth } from './gaussian-cloth.mjs';
 import { gaussianFilter } from '../webgl/gaussian-filter.mjs';
 import { createSelectiveDraw, transparencySettings } from './selective-transparency.mjs';
 import { makeCamera } from '../webgl/view.mjs';
@@ -152,6 +153,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
   const uniformWords = new Uint32Array(uniform.buffer);
   let scene, work, accumulation, tileRaster, disposed = false, cloudUpload = emptyUpload;
   const chunks = new Map(), atlases = new Map();
+  let clothPipeline;
   const emptyAtlas=buffer('Empty Gaussian footprint atlas',(64*8+4)*4,usage.STORAGE);
 
   const maxStorage = Math.min(limits.maxBufferSize, limits.maxStorageBufferBindingSize);
@@ -209,20 +211,56 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
       const began = performance.now();
       queue.writeBuffer(points, 0, Uint32Array.of(order, Number(footprints), count, 0));
       queue.writeBuffer(points, gaussianChunkBytes(0), data);
-      const cpuMs = performance.now() - began;
-      const slot = { points, footprints, capacity, count, transient };
-      const handle = Object.freeze({ get count() { return slot.count; }, order, bytes, cpuMs, dispose() {
-        if (chunks.delete(handle)) {
-          invalidateProjection(handle);
-          points.destroy();
-        }
-      } });
-      chunks.set(handle, slot);
-      return handle;
+      return attachChunk({ points, footprints, capacity, count, transient }, order, bytes, began);
     } catch (error) {
       points.destroy();
       throw error;
     }
+  }
+
+  function attachChunk(slot, order, bytes, began) {
+    const handle = Object.freeze({ get count() { return slot.count; }, order, bytes, cpuMs: performance.now() - began, dispose() {
+      if (chunks.delete(handle)) {
+        invalidateProjection(handle);
+        slot.cloth?.dispose();
+        slot.points.destroy();
+      }
+    } });
+    chunks.set(handle, slot);
+    return handle;
+  }
+
+  function uploadClothChunk(panel, positions, { order = 0 } = {}) {
+    assertOpen();
+    const began = performance.now();
+    if (typeof panel?.splatBinding !== 'function' || !Number.isInteger(order) || order < 0 || order > 0xffffffff)
+      throw new TypeError('Supply a fixed-grid cloth panel and an unsigned chunk order');
+    const binding = panel.splatBinding(), count = binding?.dabs?.length;
+    if (!Number.isInteger(count) || count < 1 || count > maxSplats)
+      throw new RangeError('Cloth Gaussian count exceeds this WebGPU device limit or is empty');
+    const bytes = gaussianChunkBytes(count);
+    const points = buffer('Resident cloth Gaussian rows', bytes, usage.STORAGE | usage.COPY_DST);
+    let cloth;
+    try {
+      clothPipeline ??= createGaussianCloth(device);
+      cloth = clothPipeline.prepare(binding, points);
+      queue.writeBuffer(points, 0, Uint32Array.of(order, 0, count, 0));
+      cloth.update(positions);
+      return attachChunk({ points, count, transient: true, cloth }, order, bytes + cloth.bytes, began);
+    } catch (error) {
+      cloth?.dispose();
+      points.destroy();
+      throw error;
+    }
+  }
+
+  function updateClothChunk(handle, positions) {
+    assertOpen();
+    const slot = chunks.get(handle);
+    if (!slot?.cloth) throw new TypeError('Supply a resident cloth chunk');
+    const bytes = slot.cloth.update(positions);
+    invalidateProjection(handle);
+    return bytes;
   }
 
   function uploadPackedChunk(data, { count, order = 0, footprints = false } = {}) {
@@ -261,7 +299,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     assertOpen();
     const slot = chunks.get(handle);
     const count = data?.length / 16;
-    if (!slot || slot.packed || !(data instanceof Float32Array) || !Number.isInteger(count) || count > slot.capacity)
+    if (!slot || slot.packed || slot.cloth || !(data instanceof Float32Array) || !Number.isInteger(count) || count > slot.capacity)
       throw new TypeError('Supply packed Gaussian records that fit the resident allocation');
     invalidateProjection(handle);
     if (count) queue.writeBuffer(slot.points, gaussianChunkBytes(0), data);
@@ -400,7 +438,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
   }
 
   function timestamps(profile, first, last = first + 1) {
-    return profile && query ? {
+    return profile && query && (first !== null || last !== null) ? {
       timestampWrites: { querySet: query, ...(first !== null && { beginningOfPassWriteIndex: first }),
         ...(last !== null && { endOfPassWriteIndex: last }) }
     } : {};
@@ -581,6 +619,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     const sameView = workspace.view && uniformWords.every((word, i) => word === workspace.view[i]);
     const projectionReused = !!sameView && sameHandles(workspace.projected, handles);
     let cameraUpload, staticOrderReused = false, binned = false;
+    const dirtyCloth = [];
     const encoder = device.createCommandEncoder({ label: 'Draw Gaussian splats' });
     if (!projectionReused) {
       tileRaster?.invalidate();
@@ -591,6 +630,17 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
       cameraUpload = { bytes: uniformBytes, cpuMs: performance.now() - time };
 
       const computeEncoder = pointAdapter ? encoder : device.createCommandEncoder({ label: 'Gaussian visibility and depth order' });
+      for (const handle of handles) {
+        const cloth = chunks.get(handle).cloth;
+        if (cloth?.dirty) dirtyCloth.push(cloth);
+      }
+      if (dirtyCloth.length) {
+        const deformation = computeEncoder.beginComputePass({ label: 'Pose cloth Gaussian chunks',
+          ...timestamps(frame.profile, 0, null) });
+        for (const cloth of dirtyCloth) cloth.encode(deformation);
+        deformation.end();
+      }
+      const startProjection = dirtyCloth.length ? null : 0;
       const sceneryCount = input - movingCount;
       const split = sameView && mergeDepth && !ray && !local && sceneryCount >= minRetainedSplats &&
         movingCount > 0 && movingCount * 4 <= sceneryCount && splitFor(workspace, sceneryCount, movingCount);
@@ -603,10 +653,10 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
         if (!staticOrderReused) {
           split.retained = null;
           sceneryRadix = encodeProjection(computeEncoder, split.scenery, scenery, sceneryCount, selectPipeline,
-            timestamps(frame.profile, 0, null));
+            timestamps(frame.profile, startProjection, null));
         }
         const movingRadix = encodeProjection(computeEncoder, split.moving, moving, movingCount, selectPipeline,
-          timestamps(frame.profile, staticOrderReused ? 0 : null, 1));
+          timestamps(frame.profile, staticOrderReused ? startProjection : null, 1));
         if (!staticOrderReused) encodeSort(computeEncoder, split.scenery, sceneryRadix, timestamps(frame.profile, 2, null));
         encodeSort(computeEncoder, split.moving, movingRadix, staticOrderReused ? timestamps(frame.profile, 2, null) : {});
         const merge = computeEncoder.beginComputePass({ label: 'Merge Gaussian depth runs', ...timestamps(frame.profile, null, 3) });
@@ -617,13 +667,14 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
         retained = scenery;
       } else {
         if (workspace.split) workspace.split.retained = null;
-        const radix = encodeProjection(computeEncoder, workspace, handles, input, selectPipeline, timestamps(frame.profile, 0));
+        const radix = encodeProjection(computeEncoder, workspace, handles, input, selectPipeline, timestamps(frame.profile, startProjection, 1));
         encodeSort(computeEncoder, workspace, radix, timestamps(frame.profile, 2));
       }
       if (!pointAdapter) {
         // Keep reusable projection and tile bins independent of caller-owned draw targets.
         if (tiles) tileRaster.bin(computeEncoder, tiles, input, timestamps(frame.profile, 4, null));
         queue.submit([computeEncoder.finish()]);
+        for (const cloth of dirtyCloth) cloth.dirty = false;
         if (tiles) binned = tiles.ready = true;
         if (split) split.retained = retained;
         workspace.view ??= new Uint32Array(uniformWords.length);
@@ -713,6 +764,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
       if (selective) encoder.copyBufferToBuffer(selective.stats,0,staging,offset+wordBytes,selective.statBytes);
     }
     queue.submit([encoder.finish()]);
+    if (pointAdapter) for (const cloth of dirtyCloth) cloth.dirty = false;
     const report = { input, cloudUpload: { ...upload }, cameraUpload: cameraUpload ?? { ...emptyUpload },
       projectionReused, staticOrderReused, workBytes: workspace.bytes + (workspace.split?.bytes ?? 0) + (tileRaster?.bytes ?? 0),
       ...(tiles && { tiledRaster: true }),
@@ -743,5 +795,5 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     query?.destroy();
     resolved?.destroy();
   }
-  return Object.freeze({ setWorld, render, uploadChunk, uploadPackedChunk, updateChunk, createFootprintAtlas, renderChunks, dispose, format, maxSplats, timestamps: timed });
+  return Object.freeze({ setWorld, render, uploadChunk, uploadPackedChunk, updateChunk, uploadClothChunk, updateClothChunk, createFootprintAtlas, renderChunks, dispose, format, maxSplats, timestamps: timed });
 }

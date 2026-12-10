@@ -155,6 +155,23 @@ active rows. The stable order ID and allocation are reused. The method returns
 the number of splat bytes written. Pass an empty `Float32Array` to hide the
 chunk while retaining the buffer for a later update.
 
+For a fixed-grid `KIT.cloth` panel, upload its binding once and send the grid
+positions on each pose change. This works with live simulation positions and
+[cloth takes](cloth-review.md#bake-and-replay) sampled into a `Float32Array`.
+
+```js
+const cape = renderer.uploadClothChunk(panel, take.sample(0), { order: 1 });
+renderer.updateClothChunk(cape, take.sample(time));
+renderer.renderChunks(target, world, [scenery, cape]);
+```
+
+Each update writes 12 bytes per grid point. The GPU updates the normals and
+Gaussian rows once before projection and depth sorting. The chunk is transient
+and uses the panel's own pigment ramps and sun. Supply positions for that
+panel only, in its row-major XYZ order. Use the CPU path for tears and when
+stage painters modify the cloth's rows. Dispose the chunk when removing the
+panel from the scene.
+
 Pass `transient: true` to `uploadChunk` for chunks that move independently
 of the scenery. At a fixed view, the renderer can retain the scenery's
 projection and depth order, sort the transient chunks, and merge the two
