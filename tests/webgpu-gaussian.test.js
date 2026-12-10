@@ -64,7 +64,7 @@ test('WebGPU keeps a multi-tile Gaussian order deterministic after offscreen cul
   assert.equal(response.error, undefined, JSON.stringify(response.error));
   assert.equal(response.result.exceptionDetails, undefined, JSON.stringify(response.result.exceptionDetails));
   const { first, empty, rasterOnly, edge, small, repeated, alternate, split, filtered, pixelArea, exact, automatic, projected, local, trimmed, resident,
-    contours, merge, radix, opacityBounds, packed, tiles, cloth, validation } = response.result.result.value;
+    contours, merge, radix, opacityBounds, packed, tiles, preview, cloth, validation } = response.result.result.value;
   assert.equal(validation, null);
   assert.equal(cloth.first.profile.visible, 1);
   assert.deepEqual(cloth.first.pixel, cloth.reference.pixel);
@@ -116,6 +116,23 @@ test('WebGPU keeps a multi-tile Gaussian order deterministic after offscreen cul
   assert.equal(tiles.empty.profile.projectionReused, false);
   assert.deepEqual(tiles.restored.pixel, tiles.first.pixel);
   assert.equal(tiles.compensated.profile.tiledRaster, undefined);
+  assert.equal(preview.moving.profile.stochasticPreview, true);
+  assert.equal(preview.moving.profile.visible, first.profile.visible);
+  assert.equal(preview.moving.profile.sortCapacity, 0);
+  assert.equal(preview.moving.profile.tiledRaster, undefined);
+  if (preview.moving.profile.gpuMs) {
+    assert.equal(preview.moving.profile.gpuMs.sorting, 0);
+    assert(preview.moving.profile.gpuMs.projectionCull >= 0);
+  }
+  assert.equal(preview.repeated.profile.projectionReused, true);
+  assert.deepEqual(preview.repeated.pixel, preview.moving.pixel);
+  assert.equal(preview.stopped.profile.stochasticPreview, undefined);
+  assert.equal(preview.stopped.profile.tiledRaster, true);
+  assert.equal(preview.stopped.profile.projectionReused, false);
+  assert.equal(preview.sameStoppedPixels, true);
+  assert.equal(preview.empty.profile.visible, 0);
+  assert.deepEqual(preview.empty.pixel, [32, 64, 128, 255]);
+  assert.equal(preview.compensated.profile.stochasticPreview, undefined);
   assert.equal(tiles.paired.profile.tiledRaster, true);
   assert.equal(tiles.paired.profile.pairedRaster, true);
   assert.equal(tiles.paired.profile.projectionReused, true);
@@ -303,6 +320,17 @@ async function fixture({ createGaussianSplatRenderer, createGaussianContourResol
   tiles.pairedEmpty = await capture(offscreen, false, 64, null, { ...edgeTiles, ...pairedOptions }, 64);
   tiles.pairedFallback = await capture(cameraTarget, false, 32, null,
     { ...pairedOptions, gaussianFilter: { footprint: 'compensated' } });
+
+  const motion = { ...tileOptions, gaussianPreview: 'stochastic', navigating: true };
+  const preview = {};
+  preview.moving = await capture(cameraTarget, false, 32, null, motion);
+  preview.repeated = await capture(cameraTarget, false, 32, null, motion);
+  const stopped = await capture(cameraTarget, false, 32, null, { ...motion, navigating: false }, 32, true);
+  preview.stopped = { profile: stopped.profile };
+  preview.sameStoppedPixels = stopped.pixel.every((v, i) => v === normalTileFrame.pixel[i]);
+  preview.empty = await capture(offscreen, false, 64, null, { ...motion, background: [32, 64, 128] }, 64);
+  preview.compensated = await capture(cameraTarget, false, 32, null,
+    { ...motion, gaussianFilter: { footprint: 'compensated' } });
 
   tiles.ellipseRows = [];
   for (const [angle, x, y, opacity] of [[.7, 0, 0, .88], [-.7, .67, -.54, .9], [.94, -.81, .54, .12], [-.9, -.76, -.41, .025]]) {
@@ -536,7 +564,7 @@ fn adaptPoint(point: Point, order: u32) -> Point {
   readback.destroy();
   image.destroy();
   return { first, empty, rasterOnly, edge, small, repeated, alternate, split, filtered, pixelArea, exact, automatic, projected, local, trimmed, resident,
-    contours, merge, radix, opacityBounds, packed, tiles, cloth, validation: error ? error.message : null };
+    contours, merge, radix, opacityBounds, packed, tiles, preview, cloth, validation: error ? error.message : null };
 }
 
 async function checkMerge(device, code, mergeTile) {

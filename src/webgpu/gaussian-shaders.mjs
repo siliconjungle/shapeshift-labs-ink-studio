@@ -438,7 +438,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 }
 `;
 
-export const rasterShader = (ray = false, local = false, contours = false, art = contours, pixelArea = false) =>
+export const rasterShader = (ray = false, local = false, contours = false, art = contours, pixelArea = false, preview = false) =>
   camera(ray, local, contours, art) + (local ? captureTransparency : '') + (pixelArea ? pixelAreaShader : '') + /* wgsl */ `
 ${contours ? 'override nativeGrid: bool = false;' : ''}
 @group(0) @binding(1) var<storage, read> ellipses: array<Ellipse>;
@@ -471,7 +471,16 @@ struct Vertex {
   @location(4) @interpolate(flat) style: u32,
   ${contours ? '@location(5) @interpolate(flat) depth: f32,' : ''}
   ${pixelArea ? '@location(6) @interpolate(flat) area: vec4f,' : ''}
+  ${preview ? '@location(7) @interpolate(flat) seed: u32,' : ''}
 }
+
+${preview ? `
+fn hash(value: u32) -> u32 {
+  let state = value * 747796405u + 2891336453u;
+  let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+  return (word >> 22u) ^ word;
+}
+` : ''}
 
 @vertex
 fn vertex(@builtin(vertex_index) id: u32, @builtin(instance_index) instance: u32) -> Vertex {
@@ -540,12 +549,18 @@ fn vertex(@builtin(vertex_index) id: u32, @builtin(instance_index) instance: u32
   let depth = clamp((bitcast<f32>(keys[instance].x) - camera.art.y) / camera.art.z, 0.0, 1.0);
   let contourDepth = select(depth,-1.0,(ellipse.rgb >> 31u) != 0u);
   ` : ''}
-  return Vertex(vec4f(position, 0.0, 1.0), sampleUV, vec4f(color.rgb, ${pixelArea ? 'alpha' : 'ellipse.alpha'})${ray ? ",raySlot" : local ? ",slot" : ""}${local ? ",instance" : ""},style${contours ? ',contourDepth' : ''}${pixelArea ? ',area' : ''});
+  ${preview ? `
+  let reference = keys[instance];
+  let vertexDepth = clamp((bitcast<f32>(reference.x) - camera.clip.x) / (camera.clip.y - camera.clip.x), 0.0, 1.0);
+  let seed = hash(reference.y) ^ hash(reference.z + 0x9e3779b9u);
+  ` : ''}
+  return Vertex(vec4f(position, ${preview ? 'vertexDepth' : '0.0'}, 1.0), sampleUV, vec4f(color.rgb, ${pixelArea ? 'alpha' : 'ellipse.alpha'})${ray ? ",raySlot" : local ? ",slot" : ""}${local ? ",instance" : ""},style${contours ? ',contourDepth' : ''}${pixelArea ? ',area' : ''}${preview ? ',seed' : ''});
 }
 
 ${contours ? 'struct Fragment { @location(0) color: vec4f, @location(1) depth: vec4f, }' : ''}
+${preview ? 'struct PreviewFragment { @location(0) color: vec4f, @builtin(sample_mask) mask: u32, }' : ''}
 @fragment
-fn fragment(input: Vertex) -> ${contours ? 'Fragment' : '@location(0) vec4f'} {
+fn fragment(input: Vertex) -> ${contours ? 'Fragment' : preview ? 'PreviewFragment' : '@location(0) vec4f'} {
   var power = -4.5 * dot(input.uv,input.uv);
   ${local ? `
   let sample = ellipses[input.slot${ray ? ` & ${raySlotMask}` : ''}];
@@ -582,12 +597,24 @@ fn fragment(input: Vertex) -> ${contours ? 'Fragment' : '@location(0) vec4f'} {
   }
   ` : ''}
   if (alpha < minimum) { discard; }
+  ${preview ? `
+  let seed = input.seed ^ (u32(input.position.x) * 0x1f123bb5u) ^ (u32(input.position.y) * 0x05491333u);
+  let bits = hash(seed);
+  let noise = f32(bits >> 8u) * (1.0 / 16777216.0);
+  // Draw a stochastic number of covered samples with a rotated mask.
+  let hits = u32(floor(4.0 * alpha + noise));
+  if (hits == 0u) { discard; }
+  let rotation = bits & 3u;
+  let mask = (1u << hits) - 1u;
+  return PreviewFragment(vec4f(input.color.rgb, 1.0), ((mask << rotation) | (mask >> (4u - rotation))) & 15u);
+  ` : `
   ${local ? 'captureLocal(vec2u(input.position.xy),input.rank,max(camera.clip.x,localDepth),input.color.rgb,alpha);' : ''}
   let color = vec4f(input.color.rgb * alpha, alpha);
   ${contours ? `
   let solid = select(0.0,alpha,input.color.a >= 1.0 && input.depth >= 0.0);
   return Fragment(color,vec4f(max(input.depth,0.0)*solid,0.0,0.0,solid));
   ` : 'return color;'}
+  `}
 }
 `;
 

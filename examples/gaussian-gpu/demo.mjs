@@ -17,7 +17,9 @@ async function start() {
   const format = navigator.gpu.getPreferredCanvasFormat();
   context.configure({ device, format, alphaMode: 'opaque' });
   const renderer = await createGaussianSplatRenderer(device, { format });
+  const usePreview = new URLSearchParams(location.search).get('preview') === 'stochastic';
   let world, demo, current, cloud, report, busy = false, loading = false, needsDraw = false, revision = 0;
+  let navigating = false, settleTimer;
   let preset = 'detail';
 
   device.lost.then(detail => { status.textContent = detail.message || 'WebGPU device lost.'; });
@@ -31,7 +33,8 @@ async function start() {
       const base = demo ? cameras[preset] : world.cam;
       const camera = { ...base, yaw: base.yaw + Number(orbit.value) * Math.PI / 180 };
       const next = await renderer.render(context.getCurrentTexture(), {
-        camera, background: [6, 15, 26], profile: true
+        camera, background: [6, 15, 26], profile: true,
+        gaussianPreview: usePreview ? 'stochastic' : undefined, navigating
       });
       if (ticket !== revision) return;
       report = { schema: 'ink.gaussian-gpu-profile.v1', asset: current, view: preset, size: [view.width, view.height],
@@ -57,6 +60,8 @@ async function start() {
     requestAnimationFrame(render);
   }
   function setPreset(presetName) {
+    clearTimeout(settleTimer);
+    navigating = false;
     preset = presetName;
     orbit.value = '0';
     for (const id of Object.keys(cameras)) get(id).setAttribute('aria-pressed', id === preset);
@@ -87,7 +92,17 @@ async function start() {
   }
 
   for (const id of Object.keys(cameras)) get(id).onclick = () => setPreset(id);
-  orbit.oninput = schedule;
+  orbit.oninput = () => {
+    if (usePreview) {
+      navigating = true;
+      clearTimeout(settleTimer);
+      settleTimer = setTimeout(() => {
+        navigating = false;
+        schedule();
+      }, 120);
+    }
+    schedule();
+  };
   get('import').onchange = async event => {
     const file = event.target.files[0];
     if (!file) return;
