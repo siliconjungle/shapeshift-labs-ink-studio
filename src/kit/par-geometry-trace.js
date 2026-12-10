@@ -32,6 +32,14 @@
     const illumination = A.lightOptions(lights);
     const sun = illumination.liveSun ?? A.light('sun').settings;
     const locals = AreaLights.prepare(illumination.areaLights, { time });
+    const shadeSteps = Math.max(0, shades - 1);
+    const ambientShade = Math.round(clamp(sun.ambient) * shadeSteps);
+    const saturated = shadeSteps ? ambientShade === shadeSteps : sun.ambient >= 1;
+    const shadowCaster = shadows && !saturated;
+    const sunCastsShadow = shadowCaster && sun.shadows && sun.intensity > 0;
+    // With no other lights, both sun outcomes stay in the ambient bin
+    // until the full sunlight reaches its upper rounding boundary.
+    const sunShadowThreshold = locals.length === 0 && shadeSteps ? ambientShade + .5 : 0;
     if (size * steps * (2 + locals.length) > 84e6) throw new RangeError('Signed-field lights exceed the ray work budget');
     const tags = A.sdfTags(source, time);
     const { objects, materials, objectIndex, materialIndex } = A.sdfTagCatalog([source], 'signed-field');
@@ -94,9 +102,10 @@
         sample(u, v + epsilon, w) - sample(u, v - epsilon, w), sample(u, v, w + epsilon) - sample(u, v, w - epsilon)],
       V.mul(direction, -1));
       const originBias = V.mad(point, n, epsilon * 5), sunDot = Math.max(0, V.dot(n, sun.direction));
-      const visible = sunDot > 0 && (!shadows || !sun.shadows ||
+      const bright = sun.ambient + sun.intensity * sunDot;
+      const visible = sunDot > 0 && (!sunCastsShadow || bright * shadeSteps >= sunShadowThreshold &&
         trace(originBias, sun.direction, 0, radius * 2.5) === Infinity);
-      const level = sun.ambient + (visible ? sun.intensity * sunDot : 0), lit = [level, level, level];
+      const level = visible ? bright : sun.ambient, lit = [level, level, level];
       for (const light of locals) {
         const delta = V.sub(light.at, point), range = V.len(delta);
         if (range < 1e-7 || range >= light.radius) continue;
@@ -106,7 +115,7 @@
           const incidence = -V.dot(light.normal, heading);
           facing *= Math.max(0, light.twoSided ? Math.abs(incidence) : incidence);
         }
-        if (facing <= 0 || shadows && light.shadows && trace(originBias, heading, 0, range - epsilon * 2) < Infinity) continue;
+        if (facing <= 0 || shadowCaster && light.shadows && trace(originBias, heading, 0, range - epsilon * 2) < Infinity) continue;
         const gain = facing * (1 - range / light.radius) ** 2 * light.intensity;
         for (let i = 0; i < 3; i++) lit[i] += gain * light.rgb[i];
       }
