@@ -1778,6 +1778,14 @@ only its nonzero offsets and their occupancy mask. Both formats preserve
 sample values and interpolated distances exactly, including signs at thin
 walls and seams. Material-only edits reuse the stored offsets.
 
+For kits with repeated sampled geometry, `P.sparseBricks.createPool({maxEntries})`
+provides a shared index for exact offset matches. Create each field with
+`pool.create({cell, brickSize, base})`. The fields can have different analytical
+bases, paint and media. Each edit still produces an independent snapshot.
+The index keeps up to 4,096 weak references by default. Call `pool.clear()`
+after building the kit to release the index entries. Published snapshots retain
+their shared geometry and remain usable.
+
 `edit({bounds, sdf, operation, smooth, material, medium, maxSamples})` returns
 a new snapshot. `union` and `subtract` combine the current field with the
 signed brush and store the offset from the base at each edited lattice point.

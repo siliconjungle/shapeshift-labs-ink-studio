@@ -2441,7 +2441,8 @@ Members and callable signatures come from the public entry point. Guide links po
 | Member | Kind | Signature or value | Guides and source |
 | --- | --- | --- | --- |
 | `KIT.procedural.sparseBricks` | namespace |  |  |
-| `KIT.procedural.sparseBricks.create` | function | `({ cell = 0.25, brickSize = 8, base = () => 1 } = {})` | [source](../../src/kit/pcv-sparse-bricks.js) |
+| `KIT.procedural.sparseBricks.create` | function | `(options = {})` | [source](../../src/kit/pcv-sparse-bricks.js) |
+| `KIT.procedural.sparseBricks.createPool` | function | `({ maxEntries = 4096 } = {})` | [source](../../src/kit/pcv-sparse-bricks.js) |
 | `KIT.procedural.sparseBricks.isSnapshot` | function | `(value)` | [source](../../src/kit/pcv-sparse-bricks.js) |
 | `KIT.procedural.sparseBricks.sharesBase` | function | `(a,b)` | [source](../../src/kit/pcv-sparse-bricks.js) |
 

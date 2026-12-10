@@ -78,6 +78,36 @@ function sameMeshes(actual,expected) {
       assert.deepEqual(chunk[key],expected.chunks[i][key],chunk.key+' '+key);
 }
 
+test('pooled offset bricks preserve independent fields, paint and copy-on-write edits',()=>{
+  const {sparseBricks}=ink.load().KIT.procedural;
+  const pool=sparseBricks.createPool({maxEntries:1});
+  const first=pool.create({cell:1,brickSize:4,base:()=>.125});
+  const second=pool.create({cell:1,brickSize:4,base:()=>.25});
+  const stamp=(start,base,material,medium)=>({operation:'reshape',
+    bounds:{min:[start,0,0],max:[start+7,3,3]},material,medium,
+    transform:(x,y,z)=>base+((x-start)%4+y*3+z*9-12)/64});
+  const a=first.edit(stamp(0,.125,'pale','wet'));
+  const b=second.edit(stamp(-8,.25,'ochre','dry'));
+  assert.equal(sparseBricks.sharesBase(a,b),false);
+  assert.deepEqual(a.attributes(3,1,1),{material:'pale',medium:'wet'});
+  assert.deepEqual(b.attributes(-5,1,1),{material:'ochre',medium:'dry'});
+  for (const x of [0,2.5,3.75,4,6.25])
+    assert.equal(a.distance(x,1.25,.5)-.125,b.distance(x-8,1.25,.5)-.25);
+
+  const point=[3,1,1], bounds={min:point,max:point};
+  const painted=a.edit({bounds,material:'trim'});
+  assert.deepEqual(painted.sampleChangesFrom(a).map(row=>[row.channel,row.samples]),[['material',1]]);
+  const carved=painted.edit({bounds,operation:'reshape',transform:(_x,_y,_z,value)=>value+.375});
+  assert.deepEqual(carved.sampleChangesFrom(painted).map(row=>[row.channel,row.samples]),[['offset',1]]);
+  assert.equal(carved.distance(...point)-a.distance(...point),.375);
+  assert.equal(carved.distance(7,1,1),a.distance(7,1,1));
+  assert.equal(b.distance(-5,1,1)-.25,a.distance(...point)-.125);
+  assert.deepEqual(a.attributes(...point),{material:'pale',medium:'wet'});
+  pool.clear();
+  assert.equal(carved.distance(...point),a.distance(...point)+.375);
+  assert.deepEqual(b.attributes(-5,1,1),{material:'ochre',medium:'dry'});
+});
+
 test('dirty samples trigger only their owning brick and seam dependencies, including arbitrary snapshot swaps',()=>{
   const {brickMeshes,root,options,surface}=alignedFixture(), before=surface.current();
   const cut=point=>({operation:'subtract',bounds:{min:point,max:point},sdf:()=>-.1});
