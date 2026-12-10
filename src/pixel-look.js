@@ -16,6 +16,8 @@ const PixelLook = (() => {
     stacks = require('./color-stack.js');
     spaces = require('./color-space.js');
   }
+  const paletteLookup = typeof PixelPaletteLookup !== 'undefined' ? PixelPaletteLookup :
+    typeof require === 'function' ? require('./pixel-palette-lookup.js') : undefined;
   const weights = Object.freeze([0.30, 0.55, 0.15]);
   const bayer = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
   const stipple = Object.freeze({
@@ -729,7 +731,31 @@ const PixelLook = (() => {
     return { w: width, h: height, rgb, use, ...(local && { palette: local.output.packed }) };
   }
   const glsl = `
+#ifdef INK_PALETTE_LOOKUP
+uniform highp usampler2D u_pixelPaletteLookup;
+uniform bool u_usePixelPaletteLookup;
+#endif
 int pixelNearest(vec3 c, bool solid) {
+#ifdef INK_PALETTE_LOOKUP
+  if (u_usePixelPaletteLookup && all(greaterThanEqual(c, vec3(0.0))) && all(lessThanEqual(c, vec3(1.0)))) {
+    ivec3 cell = min(ivec3(c * 32.0), ivec3(31));
+    uvec4 ids = texelFetch(u_pixelPaletteLookup,
+      ivec2(cell.x + 32 * (cell.y & 7), cell.y / 8 + 4 * cell.z + (solid ? 128 : 0)), 0);
+    if (ids.x != 255u) {
+      if (ids.y == 255u) return int(ids.x);
+      int best = int(ids.x);
+      float bd = 1e9;
+      for (int j = 0; j < 4; j++) {
+        uint i = ids[j];
+        if (i == 255u) break;
+        vec3 df = c - u_pal[i];
+        float d = dot(df * df, vec3(0.30, 0.55, 0.15));
+        if (d < bd) { bd = d; best = int(i); }
+      }
+      return best;
+    }
+  }
+#endif
   int best = solid && u_n > 1 ? 1 : 0; float bd = 1e9;
   for (int i = 0; i < u_pal.length(); i++) {
     if (i >= u_n) break; if (solid && i == 0 && u_n > 1) continue;
@@ -801,7 +827,7 @@ vec3 inkToneResolve(vec3 color, ivec2 pixel) {
   float rank = texelFetch(u_inkToneRanks, pixel % textureSize(u_inkToneRanks, 0), 0).r;
   return share >= mix(0.5, rank, u_inkToneAmount) ? b.rgb : a.rgb;
 }`;
-  return { nearest, rgbWeights:weights, ink, resolve, glsl, presets, toneSettings, prepareTone, toneIndex, toneGlsl, bayerRank, outputPalettes, localIndex,
+  return { nearest, paletteLookup, rgbWeights:weights, ink, resolve, glsl, presets, toneSettings, prepareTone, toneIndex, toneGlsl, bayerRank, outputPalettes, localIndex,
     bindRoles, roleColor, paletteSelector, reserveEntries, preparePalette, prepareLookPolicy, preparePaletteConstraints, paletteIndex, mediumTransform,
     prepareRemap, gradePalette, prepareColorStack, colorGrade, framePalette };
 })();

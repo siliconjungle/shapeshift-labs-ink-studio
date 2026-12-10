@@ -260,6 +260,12 @@ Members and callable signatures come from the public entry point. Guide links po
 | `toolkit.PixelLook.nearest` | function | `(c, palette, solid)` | [guide](../pixel-look.md), [source](../../src/pixel-look.js) |
 | `toolkit.PixelLook.outputPalettes` | function | `(base, locals)` | [guide](../pixel-look.md), [source](../../src/pixel-look.js) |
 | `toolkit.PixelLook.paletteIndex` | function | `(policy, rgb, x, y, { scene, grade, useDither, placement, trace } = {})` | [guide](../pixel-look.md), [source](../../src/pixel-look.js) |
+| `toolkit.PixelLook.paletteLookup` | namespace |  |  |
+| `toolkit.PixelLook.paletteLookup.compile` | function | `(colors, count = colors.length)` | [source](../../src/pixel-palette-lookup.js) |
+| `toolkit.PixelLook.paletteLookup.height` | value | `number = 256` |  |
+| `toolkit.PixelLook.paletteLookup.minColors` | value | `number = 16` |  |
+| `toolkit.PixelLook.paletteLookup.webgl` | function | `(gl, texture, unit)` | [source](../../src/pixel-palette-lookup.js) |
+| `toolkit.PixelLook.paletteLookup.width` | value | `number = 256` |  |
 | `toolkit.PixelLook.paletteSelector` | function | `(colors, roles)` | [guide](../pixel-look.md), [source](../../src/pixel-look.js) |
 | `toolkit.PixelLook.prepareColorStack` | function | `(stack, palette, roles)` | [guide](../pixel-look.md), [source](../../src/pixel-look.js) |
 | `toolkit.PixelLook.prepareLookPolicy` | function | `(definition, options = {})` | [guide](../pixel-look.md), [source](../../src/pixel-look.js) |

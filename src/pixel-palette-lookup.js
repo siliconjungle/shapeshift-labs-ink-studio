@@ -70,6 +70,24 @@ const PixelPaletteLookup = (() => {
     return result;
   }
 
-  return Object.freeze({ compile, minColors, width, height });
+  function webgl(gl, texture, unit) {
+    const sentinel = new Uint8Array(4).fill(255);
+    let uploaded;
+    function bind(table) {
+      gl.activeTexture(gl.TEXTURE0 + unit);
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      if (!uploaded || table && uploaded !== table) {
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8UI, table?.width ?? 1, table?.height ?? 1,
+          0, gl.RGBA_INTEGER, gl.UNSIGNED_BYTE, table?.texels ?? sentinel);
+        uploaded = table ?? sentinel;
+      }
+      gl.activeTexture(gl.TEXTURE0);
+    }
+    return bind;
+  }
+
+  return Object.freeze({ compile, minColors, width, height, webgl });
 })();
 if (typeof module !== 'undefined') module.exports = PixelPaletteLookup; else globalThis[Symbol.for('ink-studio.pixel-palette-lookup')] = PixelPaletteLookup;

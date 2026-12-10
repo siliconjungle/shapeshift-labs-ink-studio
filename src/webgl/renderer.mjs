@@ -133,6 +133,10 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly }) {
     const program = source => resources.program(sources.POST_VS, source);
     let simple = simpleOnly ? program(simpleResolve(sources.POST_FS)) : undefined;
     let simpleGaps;
+    const paletteLookup = toolkit.PixelLook.paletteLookup;
+    const paletteLookupUnit = 27;
+    let bindPaletteLookup, lookupColors, lookupTable, lookupUses = 0;
+    const lookupPrograms = new Map();
     const clean = program(sources.CLEAN_FS);
     // Rebirth hosts can opt into geometry specialization through the lower
     // level pipeline. The canvas path specializes its own fullscreen resolve.
@@ -354,6 +358,35 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly }) {
         }
       }
       return post ??= program(sources.POST_FS);
+    }
+
+    function lookupResolve(needsFull, colors, count) {
+      if (!paletteLookup || count < paletteLookup.minColors) return;
+      const stable = lookupColors?.length === count && lookupColors.every((color, i) => color === colors[i]);
+      if (!stable) {
+        lookupColors = colors.slice(0, count);
+        lookupTable = null;
+        lookupUses = 0;
+      }
+      lookupUses = Math.min(8, lookupUses + 1);
+      if (lookupUses < 8) return;
+      const useSimple = !needsFull && (specialize || simpleOnly) && !simpleUnavailable;
+      if (!lookupPrograms.has(useSimple)) {
+        const fragment = (useSimple ? simpleResolve(sources.POST_FS) : sources.POST_FS)
+          .replace('#version 300 es', '#version 300 es\n#define INK_PALETTE_LOOKUP');
+        try {
+          lookupPrograms.set(useSimple, program(fragment));
+        } catch (error) {
+          if (gl.isContextLost()) throw error;
+          lookupPrograms.set(useSimple, null);
+        }
+      }
+      const shader = lookupPrograms.get(useSimple);
+      if (shader) {
+        bindPaletteLookup ??= paletteLookup.webgl(gl, resources.allocate('Texture'), paletteLookupUnit);
+        bindPaletteLookup(lookupTable ??= paletteLookup.compile(lookupColors));
+      }
+      return shader;
     }
 
     function fullscreen(shader, destination, width, height, values) {
@@ -1912,7 +1945,8 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly }) {
       const styledPattern = patterned && materialStyles, facingPattern = patterned && facing;
       const relitPattern = patterned && relighting;
       if (simpleOnly) {
-        resolve = protectResolve ? (simpleGaps ??= program(simpleResolve(pixelSources({ protectGaps: true }).POST_FS))) : simple;
+        resolve = protectResolve ? (simpleGaps ??= program(simpleResolve(pixelSources({ protectGaps: true }).POST_FS))) :
+          (colored && lookupResolve(false, world.pal, palCount) || simple);
       } else if (markOutput || protectResolve || coverage || constraints || styledPattern || facingPattern || relitPattern || env?.media && patterned) {
         const cache = coverage ? contributionPost : constrainedPosts;
         const mode = (wet ? 1+Number(wet.airPockets)+2*Number(wet.layered)+4*Number(wet.atlas) : 0) +
@@ -1932,8 +1966,11 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly }) {
           textureUnit(8,constraintRows);
           if (masked) textureUnit(7, owner.textures[1]);
         }
-      } else resolve = wet ? (wet.post ??= program(wet.sources.POST_FS)) :
-        resolveProgram(patterned || glass || world.ao || frameTone || grade);
+      } else if (wet) resolve = wet.post ??= program(wet.sources.POST_FS);
+      else {
+        const needsFull = patterned || glass || world.ao || frameTone || grade;
+        resolve = colored && lookupResolve(needsFull, world.pal, palCount) || resolveProgram(needsFull);
+      }
       if (water) textureUnit(11, (colored ? contours : geometry).textures[2]);
       if (layeredGlass) {
         const at = geometry.textures.length - 2;
@@ -1958,6 +1995,7 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly }) {
           u_constraintMap: constraintMap, u_constraintMask: maskAt, u_constraintLab: constraintLab, u_constraintPairs: constraintPairs,u_constraintAnchor:constraintAnchor,u_maskOwner: 7 } : {}),
         ...(markOutput && {...marks.uniforms,u_markWorld:25,u_markRest:30}),
         u_scene: 1, u_depth: 2, u_crispScene: 5, u_crispDepth: 6, u_keyTex: 15,
+        ...(resolve.u.u_pixelPaletteLookup && { u_pixelPaletteLookup: paletteLookupUnit, u_usePixelPaletteLookup: true }),
         u_pixOn: +patterned, u_keyOn: +patterned, u_sprOn: +sprites,
         u_paintOn: paintOnPatterns,
         ...(styledPattern && { u_materialStyles: 16 }),
