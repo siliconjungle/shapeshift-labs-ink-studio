@@ -49,3 +49,49 @@ test('signed-field rendering actually uses sampled intersections', () => {
     assert(Math.abs(source.sample(...point))<1e-6);
   }
 });
+
+test('a cached sampled occluder can answer visibility without changing the first hit', () => {
+  const source = grid(x => (x-.35)*(x-4.6), {shape:[9,3,3]});
+  const { trace } = geometry.sampledSDFTrace(source);
+  const hint = { cell:-1 }, right = [1,0,0];
+  assert(Number.isFinite(trace([2,.6,.5],right,0,6,true,hint)));
+  const late = hint.cell;
+  assert(late>=0);
+
+  // The later crossing still blocks a shadow ray. A primary ray must
+  // report the closer crossing even when supplied the same hint.
+  const near = [.2,.62,.52];
+  assert(Number.isFinite(trace(near,right,0,6,true,hint)));
+  assert.equal(hint.cell,late);
+  const closest = trace(near,right,0,6);
+  assert(closest>0 && closest<.3);
+  assert.equal(trace(near,right,0,6,false,hint),closest);
+  assert.equal(hint.cell,late);
+
+  // A clipped shadow ends before the cached crossing. Test the closer
+  // surface if it is in range, and clear the hint on a complete miss.
+  assert(Number.isFinite(trace(near,right,0,.3,true,hint)));
+  assert.notEqual(hint.cell,late);
+  hint.cell=late;
+  assert.equal(trace([1,.62,.52],right,0,3,true,hint),Infinity);
+  assert.equal(hint.cell,-1);
+});
+
+test('sampled shadow hints preserve tangent, lattice-face, and edited-field visibility', () => {
+  const source = grid((x,y)=>(x-.5)*(y-.5), {shape:[5,5,4]});
+  const edited = grid((x,y)=>(x-2.4)*(y-2.1), {shape:[5,5,4]});
+  const hint = { cell:-1 };
+  for (const field of [source,edited,source]) {
+    const { trace } = geometry.sampledSDFTrace(field);
+    for (let row=0; row<12; row++) for (let col=0; col<16; col++) {
+      for (const [origin,direction] of [
+        [[0,.025*row,.0625*col],[Math.SQRT1_2,Math.SQRT1_2,0]],
+        [[4,2+(row-6)*1e-12,1],[-1,0,0]],
+      ]) {
+        const end=.1+col*.27;
+        const expected = Number.isFinite(trace(origin,direction,0,end));
+        assert.equal(Number.isFinite(trace(origin,direction,0,end,true,hint)),expected);
+      }
+    }
+  }
+});

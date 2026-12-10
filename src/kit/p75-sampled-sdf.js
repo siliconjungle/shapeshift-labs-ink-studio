@@ -5,7 +5,7 @@
   const finiteXYZ = p => Array.isArray(p) && p.length === 3 && Array.from(p).every(Number.isFinite);
   const clamp = (n, low, high) => Math.max(low, Math.min(high, n));
 
-  function earliestRoot(a, b, c, d) {
+  function earliestRoot(a, b, c, d, anyHit) {
     const tolerance = 32 * Number.EPSILON * Math.max(Math.abs(a), Math.abs(b), Math.abs(c), Math.abs(d));
     const value = t => ((d*t+c)*t+b)*t+a;
     let first = Infinity, second = Infinity;
@@ -29,6 +29,8 @@
       const highValue = value(upper);
       if (Math.abs(lowValue) <= tolerance) return lower;
       if ((lowValue < 0) !== (highValue < 0)) {
+        // Visibility uses the root's existence, so skip refining its depth.
+        if (anyHit) return lower;
         let l = lower, r = upper;
         for (let j = 0; j < 32; j++) {
           const middle = (l+r)/2;
@@ -44,12 +46,30 @@
     return Infinity;
   }
 
-  function cellRay(values, at, x, y, z, u, v, w) {
+  function cellRay(values, at, x, y, z, u, v, w, anyHit) {
     const a = values[at], b = values[at+1], c = values[at+2], d = values[at+3];
     const e = values[at+4], f = values[at+5], g = values[at+6], h = values[at+7];
     return earliestRoot(a+b*x+c*y+d*z+e*x*y+f*x*z+g*y*z+h*x*y*z,
       b*u+c*v+d*w+e*(x*v+y*u)+f*(x*w+z*u)+g*(y*w+z*v)+h*(u*y*z+v*x*z+w*x*y),
-      e*u*v+f*u*w+g*v*w+h*(u*v*z+u*w*y+v*w*x), h*u*v*w);
+      e*u*v+f*u*w+g*v*w+h*(u*v*z+u*w*y+v*w*x), h*u*v*w, anyHit);
+  }
+
+  function faceTime(coordinate, origin, direction, inverse) {
+    return Number.isFinite(inverse) ? (coordinate - origin) * inverse : (coordinate - origin) / direction;
+  }
+
+  function crossingInCell(coefficients, at, x, y, z, u, v, w, guard) {
+    // Keep the witness inside the cell and require a sign change with slack.
+    // Tangencies and lattice-face hits keep the usual solver.
+    const x0=x+u*.03125,y0=y+v*.03125,z0=z+w*.03125;
+    const x1=x+u*.96875,y1=y+v*.96875,z1=z+w*.96875;
+    if (Math.min(x0,y0,z0,x1,y1,z1)<=guard || Math.max(x0,y0,z0,x1,y1,z1)>=1-guard) return false;
+    const a=coefficients[at], b=coefficients[at+1], c=coefficients[at+2], d=coefficients[at+3];
+    const e=coefficients[at+4], f=coefficients[at+5], g=coefficients[at+6], h=coefficients[at+7];
+    const lo=a+b*x0+c*y0+d*z0+e*x0*y0+f*x0*z0+g*y0*z0+h*x0*y0*z0;
+    const hi=a+b*x1+c*y1+d*z1+e*x1*y1+f*x1*z1+g*y1*z1+h*x1*y1*z1;
+    const margin=(8*guard+1e-13)*(Math.abs(a)+Math.abs(b)+Math.abs(c)+Math.abs(d)+Math.abs(e)+Math.abs(f)+Math.abs(g)+Math.abs(h));
+    return lo < -margin && hi > margin || hi < -margin && lo > margin;
   }
 
   function sampledSDF({ origin, spacing, shape, values } = {}) {
@@ -152,7 +172,7 @@
       }
       return { cols, near, far };
     }
-    function trace(origin,direction,start,end) {
+    function trace(origin,direction,start,end,anyHit,hint) {
       for (let i=0;i<3;i++) {
         const axis = direction[i], from = origin[i];
         if (!axis) {
@@ -169,6 +189,23 @@
       const dx = direction[0]/sx, dy = direction[1]/sy, dz = direction[2]/sz;
       const rx = 1/dx, ry = 1/dy, rz = 1/dz;
       const px = Number(dx>0), py = Number(dy>0), pz = Number(dz>0);
+      // A verified occluder answers a visibility query regardless of its
+      // depth. A nearest-hit query still has to visit all earlier cells.
+      if (anyHit && hint?.cell >= 0) {
+        const { cell } = hint;
+        const x=cell%nx, y=Math.floor(cell/nx)%ny, z=Math.floor(cell/(nx*ny));
+        const entry=Math.max(start, dx ? faceTime(x+1-px,ox,dx,rx) : -Infinity,
+          dy ? faceTime(y+1-py,oy,dy,ry) : -Infinity, dz ? faceTime(z+1-pz,oz,dz,rz) : -Infinity);
+        const exit=Math.min(end, dx ? faceTime(x+px,ox,dx,rx) : Infinity,
+          dy ? faceTime(y+py,oy,dy,ry) : Infinity, dz ? faceTime(z+pz,oz,dz,rz) : Infinity);
+        const length=exit-entry, at=locations[cell];
+        if (at && length>0) {
+          const guard=1e-12*(1+Math.abs(ox)+Math.abs(oy)+Math.abs(oz)+
+            (Math.abs(dx)+Math.abs(dy)+Math.abs(dz))*Math.max(Math.abs(entry),Math.abs(exit)));
+          if (crossingInCell(coefficients,(at-1)*8,ox+dx*entry-x,oy+dy*entry-y,oz+dz*entry-z,
+            dx*length,dy*length,dz*length,guard)) return entry;
+        }
+      }
       let t = start;
       let x = locate(ox+dx*t,nx,dx), y = locate(oy+dy*t,ny,dy), z = locate(oz+dz*t,nz,dz);
       while (x>=0 && x<nx && y>=0 && y<ny && z>=0 && z<nz) {
@@ -183,8 +220,11 @@
         const at = skip ? 0 : locations[x+nx*(y+ny*z)];
         if (at && next>=t) {
           const length = next-t;
-          const root = cellRay(coefficients,(at-1)*8,ox+dx*t-x,oy+dy*t-y,oz+dz*t-z,dx*length,dy*length,dz*length);
-          if (Number.isFinite(root)) return t+length*root;
+          const root = cellRay(coefficients,(at-1)*8,ox+dx*t-x,oy+dy*t-y,oz+dz*t-z,dx*length,dy*length,dz*length,anyHit);
+          if (Number.isFinite(root)) {
+            if (anyHit && hint) hint.cell = x+nx*(y+ny*z);
+            return t+length*root;
+          }
         }
         if (next>=end) break;
         t = Math.max(t,next);
@@ -194,6 +234,7 @@
         if (skip || ty===next) y = ty===next ? yy+py-1 : locate(oy+dy*t,ny,dy);
         if (skip || tz===next) z = tz===next ? zz+pz-1 : locate(oz+dz*t,nz,dz);
       }
+      if (anyHit && hint) hint.cell = -1;
       return Infinity;
     }
     function raycast({ origin: from, direction, maxDistance = 100 } = {}) {

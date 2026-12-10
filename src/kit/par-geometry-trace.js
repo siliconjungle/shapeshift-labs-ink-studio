@@ -65,18 +65,20 @@
     // separately from the legacy distance-query budget.
     const intervals = intervalPlan && size * (2 + locals.length) * 2 * intervalPlan.leaves ** 2 <= 84e6
       ? intervalPlan : null;
+    const sunHint = sampled && sunCastsShadow && { cell: -1 };
+    const localHints = sampled && shadowCaster && !boundLocals && locals.map(light => light.shadows && { cell: -1 });
     let queries = 0, hits = 0, sampledRays = 0, intervalRays = 0;
-    function trace(origin, direction, start, end) {
+    function trace(origin, direction, start, end, anyHit, hint) {
       if (sampled && bounds === undefined) {
         sampledRays++;
-        return sampled.trace(origin,direction,start,end);
+        return sampled.trace(origin,direction,start,end,anyHit,hint);
       }
       const span = [start, end];
       for (let axis = 0; axis < 3; axis++) if (!SceneOptics.slab(span, origin[axis], direction[axis],
         domain.min[axis] - epsilon, domain.max[axis] + epsilon)) return Infinity;
       if (sampled) {
         sampledRays++;
-        return sampled.trace(origin,direction,span[0],span[1]);
+        return sampled.trace(origin,direction,span[0],span[1],anyHit,hint);
       }
       if (intervals) {
         intervalRays++;
@@ -114,7 +116,7 @@
       if (low.every((level, i) =>
         shadeByte(level, ink[i], shadeSteps) === shadeByte(high[i], ink[i], shadeSteps))) return low;
       for (let at = 0; at < end; at += 8) {
-        if (pending[at + 4] && trace(origin, [pending[at], pending[at + 1], pending[at + 2]], 0, pending[at + 3]) < Infinity)
+        if (pending[at + 4] && trace(origin, [pending[at], pending[at + 1], pending[at + 2]], 0, pending[at + 3], true) < Infinity)
           continue;
         for (let i = 0; i < 3; i++) lit[i] += pending[at + 5 + i];
       }
@@ -145,9 +147,10 @@
       if (boundLocals) {
         if (direct > 0) pendingEnd = recordLight(0, sun.direction, radius * 2.5, sunCastsShadow, direct, white);
       } else if (sunDot > 0 && (!sunCastsShadow || bright * shadeSteps >= sunShadowThreshold &&
-          trace(originBias, sun.direction, 0, radius * 2.5) === Infinity)) level = bright;
+          trace(originBias, sun.direction, 0, radius * 2.5, true, sunHint) === Infinity)) level = bright;
       let lit = [level, level, level];
-      for (const light of locals) {
+      for (let index=0; index<locals.length; index++) {
+        const light = locals[index];
         const delta = V.sub(light.at, point), range = V.len(delta);
         if (range < 1e-7 || range >= light.radius) continue;
         const heading = V.mul(delta, 1 / range);
@@ -157,7 +160,8 @@
           facing *= Math.max(0, light.twoSided ? Math.abs(incidence) : incidence);
         }
         const reach = range - epsilon * 2;
-        if (facing <= 0 || !boundLocals && shadowCaster && light.shadows && trace(originBias, heading, 0, reach) < Infinity) continue;
+        if (facing <= 0 || !boundLocals && shadowCaster && light.shadows &&
+            trace(originBias, heading, 0, reach, true, localHints?.[index]) < Infinity) continue;
         const gain = facing * (1 - range / light.radius) ** 2 * light.intensity;
         if (boundLocals) {
           if (gain > 0) pendingEnd = recordLight(pendingEnd, heading, reach, light.shadows, gain, light.rgb);
