@@ -1583,6 +1583,7 @@ Members and callable signatures come from the public entry point. Guide links po
 | Member | Kind | Signature or value | Guides and source |
 | --- | --- | --- | --- |
 | `KIT.procedural.sampling` | namespace |  |  |
+| `KIT.procedural.sampling.bakeSurfacePaint` | function | `(geometry, marks, { maxTraversals = 12000000 } = {})` | [guide](../surface-brushwork.md#bake-pigment-along-an-indexed-surface), [source](../../src/kit/p43a-surface-paint-bake.js) |
 | `KIT.procedural.sampling.centeredGridRange` | function | `(domain, count, region = domain)` | [source](../../src/kit/p45-centered-grid-range.js) |
 | `KIT.procedural.sampling.eliminate` | function | `(input, { count, radius, weights, power = 8, progressive = false, maxChecks = 3000000 } = {})` | [source](../../src/kit/p42-sample-layouts.js) |
 | `KIT.procedural.sampling.geodesicSpacing` | function | `(points, links, { distance, candidates, maxTraversals = 3000000 } = {})` | [source](../../src/kit/p43-surface-sample-layouts.js) |

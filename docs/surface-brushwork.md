@@ -54,3 +54,47 @@ node cli/ink-studio.js render examples/surface-brushwork.js \
 Add `--brushwork off` to compare the underlying material. The Node and WebGL
 frame option is `brushwork: false`. Legacy material paint stamps remain
 available through [surface brush](surface-brush.md).
+
+## Bake pigment along an indexed surface
+
+Use `KIT.procedural.sampling.bakeSurfacePaint` for paint that should stay on
+the mesh through a sharp corner or a narrow gap. Start with shared mesh
+indices from a sculpt extraction or editable mesh. The baker follows
+connected edges and transports the brush direction around bends. It
+approximates an anisotropic Gaussian on the surface and interpolates the
+result as premultiplied corner paint in the native renderer.
+
+```js
+const surface = { positions, indices };
+const paint = K.procedural.sampling.bakeSurfacePaint(surface, [{
+  triangle: 84,
+  weights: [.2, .5, .3],
+  direction: [1, .25, 0],
+  sigma: [.12, .045],
+  color: 0x536c50,
+  opacity: .8
+}]);
+const painted = K.sceneMeshes.create({
+  id: 'chipped-statue', positions, indices, uvs,
+  materials: [{ id: 'limestone', color: 0xb19b83 }],
+  cornerTints: paint.cornerTints,
+  tintBlend: paint.tintBlend
+});
+```
+
+The triangle uses source index order. `weights` are barycentric coordinates
+within that triangle. The two `sigma` values are world-space standard
+deviations along and across the projected direction. Marks composite in
+input order and fade to zero at three standard deviations. Paint follows
+index connectivity independently of UV values. If an import split the
+indices at a UV seam, bake on the shared topology and transfer the corner
+tints using the corresponding source corners. Keep separate indices
+where paint must stay on separate sheets.
+
+Use a mesh fine enough to sample the narrowest mark. This bake inherits
+the renderer's corner interpolation and uses the receiving mesh's existing
+materials, surface passes and geometry. Supply only pigment marks to the
+baker. Keep raised marks such as chipped edges, bristles and moss clumps
+as separate geometry when they contribute to the silhouette. Inspect
+`paint.work` for the painted vertex count and path traversals. The optional
+`maxTraversals` caps edge visits and defaults to 12,000,000.
