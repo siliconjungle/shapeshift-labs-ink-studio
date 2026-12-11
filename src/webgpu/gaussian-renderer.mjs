@@ -2,6 +2,7 @@ import { createGaussianCloth } from './gaussian-cloth.mjs';
 import { gaussianFilter } from '../webgl/gaussian-filter.mjs';
 import { createSelectiveDraw, transparencySettings } from './selective-transparency.mjs';
 import { makeCamera } from '../webgl/view.mjs';
+import { opaqueDepthFormat, validateOpaqueDepth } from './opaque-depth.mjs';
 import { createRadixSorter, radixInputMinimum, radixVisibleMinimum } from './gaussian-radix.mjs';
 import { createGaussianTiles, gaussianTileSize } from './gaussian-tiles.mjs';
 import { createGaussianVisibility } from './gaussian-visibility.mjs';
@@ -96,6 +97,21 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     };
   }
   const drawPipeline = (...args) => device.createRenderPipelineAsync(drawSettings(...args));
+  const opaqueDraw = [];
+  let opaqueProjectionBuffer;
+  const opaqueProjection = new Float32Array(4);
+  function opaqueDepthPipelines(ray) {
+    const index = Number(ray);
+    if (!opaqueDraw[index]) {
+      const label = ray ? 'Gaussian ray blend with opaque depth' : 'Gaussian ellipse blend with opaque depth';
+      const module = shader(label, rasterShader(ray, false, false, artCamera, false, false, false, true));
+      opaqueDraw[index] = [device.createRenderPipeline({
+        ...drawSettings(label, module, format, true),
+        depthStencil: { format: opaqueDepthFormat, depthCompare: 'less-equal', depthWriteEnabled: false }
+      })];
+    }
+    return opaqueDraw[index];
+  }
   let areaDraw;
   function pixelAreaPipelines() {
     if (!areaDraw) {
@@ -593,7 +609,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
       throw new TypeError('Supply a single-sampled 2D render target in the renderer format');
     }
     const { width, height } = target;
-    const { depth, nativeColor, nativeDepth } = frame;
+    const { depth, nativeColor, nativeDepth, opaqueDepth } = frame;
     const contour = nativeColor !== undefined || nativeDepth !== undefined;
     if (contour && !contours) throw new TypeError('Enable contours when creating the Gaussian renderer');
     if (contour && (!validTarget(depth, 'rgba8unorm') || !validTarget(nativeDepth, 'rgba8unorm') ||
@@ -608,6 +624,13 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     const automatic = setting?.automatic === true && !view.ortho;
     const ray = (setting?.ray === true || automatic) && !view.ortho;
     const local = (frame.splatOrder ?? world.look?.splatOrder) === 'selective';
+    if (opaqueDepth !== undefined) {
+      validateOpaqueDepth(opaqueDepth, target);
+      if (frame.cameraSnapshot === undefined)
+        throw new TypeError('Opaque depth needs the camera snapshot used to render it');
+      if (contour || local || setting?.compensated || setting?.pixelArea)
+        throw new TypeError('Opaque depth needs center-depth ordering and uncompensated coverage without contours');
+    }
     if (contour && (ray || local || setting?.compensated || setting?.pixelArea))
       throw new TypeError('Contours use affine projection with center-depth ordering and uncompensated coverage');
     if (local && setting?.pixelArea)
@@ -631,7 +654,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     const [r,g,b] = frame.background ?? world.bg;
     const background = [r/255,g/255,b/255,1];
     const rasterMode = frame.gaussianRaster ?? world.look?.gaussianRaster;
-    const wantsPreview = (frame.gaussianPreview ?? world.look?.gaussianPreview) === 'stochastic' &&
+    const wantsPreview = !opaqueDepth && (frame.gaussianPreview ?? world.look?.gaussianPreview) === 'stochastic' &&
       frame.navigating === true && input > 0 &&
       !ray && !local && !contour && !pointAdapter && !setting?.compensated && !setting?.pixelArea &&
       (format === 'rgba8unorm' || format === 'bgra8unorm');
@@ -639,7 +662,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     const paired = rasterMode === 'tiles-paired';
     const row = rasterMode === 'tiles-row';
     const tiled = rasterMode === 'tiles' || paired || row;
-    const tiles = !preview && tiled && canTile && input > 0 && !ray && !local && !contour && !setting?.compensated && !setting?.pixelArea &&
+    const tiles = !opaqueDepth && !preview && tiled && canTile && input > 0 && !ray && !local && !contour && !setting?.compensated && !setting?.pixelArea &&
       atlas === emptyAtlas && background.every(channel => channel >= 0 && channel <= 1) &&
       (tileRaster ??= createGaussianTiles(device, resolve, group)).prepare(workspace, input, width, height);
     if (tiles) tileRaster.setBackground(tiles, background);
@@ -786,19 +809,39 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
       drawGrid(nativeColor.createView({ mipLevelCount: 1 }), nativeDepth, 1);
     } else {
       const area = setting?.pixelArea;
-      const modes = area ? pixelAreaPipelines() : workspace.drawModes;
+      const modes = opaqueDepth ? opaqueDepthPipelines(ray) : area ? pixelAreaPipelines() : workspace.drawModes;
+      if (opaqueDepth) {
+        // Use the mesh camera's clip transform, including its near plane.
+        const matrix = view.projection;
+        const coefficients = [matrix[10], matrix[14], matrix[11], matrix[15]];
+        if (!opaqueProjectionBuffer || coefficients.some((value, i) => value !== opaqueProjection[i])) {
+          const time = performance.now();
+          opaqueProjectionBuffer ??= buffer('Gaussian opaque depth projection', opaqueProjection.byteLength,
+            usage.UNIFORM | usage.COPY_DST);
+          opaqueProjection.set(coefficients);
+          queue.writeBuffer(opaqueProjectionBuffer, 0, opaqueProjection);
+          cameraUpload ??= { bytes: 0, cpuMs: 0 };
+          cameraUpload.bytes += opaqueProjection.byteLength;
+          cameraUpload.cpuMs += performance.now() - time;
+        }
+      }
       const floating = (setting?.compensated || area) && resolve ? floatTarget(width,height) : null;
       const pass = encoder.beginRenderPass({
         label: 'Rasterize visible ellipses', ...timestamps(frame.profile, 4),
         colorAttachments: [{
-          view: floating?.view ?? output, clearValue: background,
-          loadOp: 'clear', storeOp: 'store'
-        }]
+          view: floating?.view ?? output, storeOp: 'store',
+          ...(opaqueDepth ? { loadOp: 'load' } : { loadOp: 'clear', clearValue: background })
+        }],
+        ...(opaqueDepth && { depthStencilAttachment: {
+          view: opaqueDepth.createView({ mipLevelCount: 1 }), depthReadOnly: true
+        } })
       });
       if (workspace.atlas!==atlas || workspace.rasterModes!==modes) {
         workspace.atlas=atlas;
         workspace.rasterModes=modes;
-        workspace.raster=group(modes[0],camera,workspace.ellipses,workspace.keys,atlas);
+        workspace.raster=opaqueDepth
+          ? group(modes[0],camera,workspace.ellipses,workspace.keys,atlas,opaqueProjectionBuffer)
+          : group(modes[0],camera,workspace.ellipses,workspace.keys,atlas);
         workspace.floating=modes[1]&&group(modes[1],camera,workspace.ellipses,workspace.keys,atlas);
       }
       pass.setPipeline(modes[floating ? 1 : 0]);
@@ -816,7 +859,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
 
     }
 
-    const readVisibility = frame.visibilityFeedback && input > 0 && !ray && !local && !contour && !pointAdapter &&
+    const readVisibility = frame.visibilityFeedback && input > 0 && !opaqueDepth && !ray && !local && !contour && !pointAdapter &&
       !setting?.compensated && !setting?.pixelArea &&
       (visibilityProbe ??= createGaussianVisibility(device, camera, artCamera, group))
         .encode(encoder, workspace, atlas, width, height, timestamps(frame.profile, 6));
@@ -872,6 +915,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     previewTarget?.destroy();
     selectiveDraw.dispose();
     camera.destroy();
+    opaqueProjectionBuffer?.destroy();
     if (adapterUniforms) adapterUniforms.destroy();
     query?.destroy();
     resolved?.destroy();

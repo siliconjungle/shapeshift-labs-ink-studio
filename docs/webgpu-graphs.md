@@ -595,6 +595,38 @@ loading. Call `stream.dispose()` to release its GPU resources. The
 preview shades vertex colors with a directional light. For textured
 reconstructions and residual splats, see [Scan to mesh](scan-to-mesh.md).
 
+### Occlude splats with streamed meshes
+
+Draw the mesh into the frame’s color target and a caller-owned
+single-sampled `depth24plus` texture with the same dimensions. Draw
+the splats into that color target with the same depth texture and the
+camera snapshot returned by the mesh pass.
+
+```js
+const target = context.getCurrentTexture();
+// Keep this depth texture across frames and recreate it when the target resizes.
+const opaqueDepth = device.createTexture({
+  size: [target.width, target.height], format: 'depth24plus',
+  usage: GPUTextureUsage.RENDER_ATTACHMENT
+});
+const { cameraSnapshot } = stream.render(target, { yaw: .5, opaqueDepth });
+gaussians.renderChunks(target, world, handles, { cameraSnapshot, opaqueDepth });
+```
+
+Each mesh render clears color and depth before drawing the currently
+resident chunks. The splat draw blends into the resulting color and
+reads depth without writing it. Affine footprints use center depth,
+so place surface pigment just above the mesh along its normal. Perspective
+ray footprints test depth at each sample. Draw opaque coverage in the
+mesh and leave thin details or pigment in the splat layer.
+
+Shared depth uses the sorted raster path with uncompensated coverage.
+Tile rasterization and stochastic previews use this path when shared
+depth is supplied. Draw contours, selective transparency, and
+pixel-area filtering separately. The splat profile counts projected
+splats before the per-pixel depth test, and stream visibility feedback
+uses its conservative fallback in this mode.
+
 ## Inspect a patch while orbiting
 
 In the [Pelagic viewer](../examples/live-gaussian/index.html), click either view
