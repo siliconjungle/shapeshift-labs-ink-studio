@@ -2,6 +2,7 @@ import { captureStreamingCamera } from '../webgl/view.mjs';
 import { decodeGaussianChunkPayload, gaussianRecordBytes, gaussianRecordFloats, inspectGaussianChunkManifest } from '../gaussian-chunks.mjs';
 import { gaussianChunkBytes } from './gaussian-renderer.mjs';
 import { createGaussianChunkInterest } from './gaussian-interest.mjs';
+import { createGaussianPayloadReader } from './gaussian-payload-reader.mjs';
 
 const noObservations = new Map();
 const visibilityInterval = 8;
@@ -14,32 +15,6 @@ function nearbyCamera(a, b) {
   const facing = (first, second) => first[0] * second[0] + first[1] * second[1] + first[2] * second[2];
   return distance <= (a.ortho ? .04 * a.tangent : .15) &&
     facing(a.back, b.back) >= .9995 && facing(a.right, b.right) >= .9995;
-}
-
-async function readPayload(response, size, signal) {
-  signal.throwIfAborted();
-  const reader = response.body?.getReader();
-  if (!reader) throw new Error('Gaussian chunk response has no binary body');
-  const cancel = () => reader.cancel().catch(() => {});
-  signal.addEventListener('abort', cancel, { once: true });
-  let offset = 0;
-  try {
-    const data = new Uint8Array(size);
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      if (offset + value.byteLength > data.length) throw new RangeError('Gaussian chunk exceeds its byte reservation');
-      data.set(value, offset);
-      offset += value.byteLength;
-    }
-    signal.throwIfAborted();
-    if (offset !== data.length) throw new RangeError('Gaussian chunk response ended before the reserved byte count');
-    return data;
-  } finally {
-    signal.removeEventListener('abort', cancel);
-    await cancel();
-    reader.releaseLock();
-  }
 }
 
 export function createGaussianChunkStream(renderer, toolkit, manifest, {
@@ -58,6 +33,7 @@ export function createGaussianChunkStream(renderer, toolkit, manifest, {
     throw new RangeError('Gaussian streaming needs valid decoded cache and per-frame upload byte budgets');
   if (typeof visibilityRefinement !== 'boolean') throw new TypeError('visibilityRefinement must be a boolean');
   const base = new URL('.', url);
+  const readPayload = createGaussianPayloadReader(fetchFile);
   const footprintAPI = kit?.splatFootprints ?? toolkit?.splatFootprints;
   const bakeCache = kit?.authoring?.bakeCache ?? toolkit?.authoring?.bakeCache;
   if (decodedCacheBytes && !bakeCache) throw new TypeError('Decoded chunk caching needs the Ink Studio bake cache');
@@ -75,6 +51,8 @@ export function createGaussianChunkStream(renderer, toolkit, manifest, {
   function updateManifest(next) {
     if (disposed) throw new Error('Gaussian stream is disposed');
     inspectGaussianChunkManifest(next);
+    const { archive } = next;
+    const archiveUrl = archive && new URL(archive.file, base);
     const styles = next.footprints ?? [];
     const key = JSON.stringify(styles);
     const slots = styles.map(Boolean);
@@ -93,14 +71,18 @@ export function createGaussianChunkStream(renderer, toolkit, manifest, {
         if (splats > maxSplats) continue;
         const encoding = level.encoding ?? 'raw', size = level.payloadBytes ?? splats * gaussianRecordBytes;
         const packed = encoding === 'gpu1' && typeof renderer.uploadPackedChunk === 'function';
+        const range = level.offset === undefined ? undefined : { url: archiveUrl, offset: level.offset, bytes: archive.bytes };
         const old = previousLevels?.[levels.length];
-        if (old && old.id === id && old.file === file && old.sourceRevision === revision && old.splats === splats &&
+        const oldRange = old?.input.range;
+        const sameRange = oldRange?.url.href === range?.url.href && oldRange?.offset === range?.offset &&
+          oldRange?.bytes === range?.bytes;
+        if (old && sameRange && old.id === id && old.file === file && old.sourceRevision === revision && old.splats === splats &&
             old.error === error && old.maxDistance === maxDistance && old.input.encoding === encoding && old.input.size === size) {
           levels.push(old);
         } else {
           levels.push({ id, file, sourceRevision: revision, splats, error, maxDistance,
             revision: JSON.stringify([revision, file, size, profile]), bytes: packed ? size : gaussianChunkBytes(splats),
-            input: { url: new URL(file, base), order, slots: chunk.footprints ? slots : undefined, encoding, size, packed } });
+            input: { url: new URL(file, base), order, slots: chunk.footprints ? slots : undefined, encoding, size, packed, range } });
         }
       }
       currentDefinitions.set(chunk.id, { order, profile, mask, levels });
@@ -180,9 +162,7 @@ export function createGaussianChunkStream(renderer, toolkit, manifest, {
       let data = cache?.read('gaussianChunk', key);
       let fetchedBytes = 0, decodeTime = 0;
       if (!data) {
-        const response = await fetchFile(input.url, { signal });
-        if (!response.ok) throw new Error('Gaussian chunk request failed with HTTP ' + response.status);
-        const payload = await readPayload(response, input.size, signal);
+        const payload = await readPayload(input, signal);
         signal.throwIfAborted();
         const decodeStart = performance.now();
         data = input.packed ? payload : decodeGaussianChunkPayload(payload, splats, input.encoding);

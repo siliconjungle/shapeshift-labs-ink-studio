@@ -14,7 +14,7 @@ const address = /^([A-Za-z0-9_-]{1,96})\/(0|[1-9][0-9]{0,6})$/;
 const rowsName = /^rows-([a-f0-9]{20})\.json$/;
 const receiptName = /^edit-([a-f0-9]{20})\.json$/;
 const checksum = /-([a-f0-9]{20})\.[^.]+$/;
-const hashedLevel = /^chunk-[A-Za-z0-9_-]+-lod-\d+-[a-f0-9]{20}\.(bin|irc)$/;
+const hashedLevel = /^chunk-[A-Za-z0-9_-]+-lod-\d+-[a-f0-9]{20}\.(?:bin|irc|gpc)$/;
 const hex = /^[a-f0-9]{64}$/;
 const record = value => value && Object.getPrototypeOf(value) === Object.prototype;
 const fields = (value, keys) => record(value) && Object.keys(value).every(key => keys.includes(key));
@@ -26,19 +26,20 @@ const gridKey = (layer, cell) => JSON.stringify([layer, cell]);
 const sha = data => Pack.hash(JSON.stringify(data));
 const at = (chunk, row) => chunk + '/' + row;
 
-function readBytes(file, limit, exact) {
+function readBytes(file, limit, exact, slice) {
   const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
   try {
     const stat = fs.fstatSync(fd);
-    if (!stat.isFile() || stat.size > limit || exact !== undefined && stat.size !== exact)
+    const size = slice?.size ?? stat.size, start = slice?.offset ?? 0;
+    if (!stat.isFile() || size > limit || exact !== undefined && stat.size !== exact || size > stat.size - start)
       throw new RangeError('Invalid stream byte length for ' + file);
-    const bytes = Buffer.alloc(stat.size);
+    const bytes = Buffer.alloc(size);
     for (let offset = 0; offset < bytes.length;) {
-      const count = fs.readSync(fd, bytes, offset, bytes.length - offset, offset);
+      const count = fs.readSync(fd, bytes, offset, bytes.length - offset, start + offset);
       if (!count) throw new RangeError('Incomplete stream payload ' + file);
       offset += count;
     }
-    const base=path.basename(file);
+    const base=slice?.name ?? path.basename(file);
     const expected = (hashedLevel.test(base) || rowsName.test(base) || receiptName.test(base)) && checksum.exec(base)?.[1];
     if (expected && Pack.shortHash(bytes) !== expected) throw new RangeError('Stream payload checksum differs for ' + file);
     return bytes;
@@ -115,15 +116,21 @@ function index(manifest, override) {
     asset:sha({ manifest, packing }), redirects:[], retired:[] } };
 }
 
-function loadLevel(directory, api, level) {
-  const bytes = readBytes(path.join(directory, level.file), 4_000_000 * 128, level.payloadBytes ?? level.splats * 64);
+function readLevelBytes(directory, level, archive) {
+  const size = level.payloadBytes ?? level.splats * 64, limit = 4_000_000 * 128;
+  if (level.offset === undefined) return readBytes(path.join(directory, level.file), limit, size);
+  return readBytes(path.join(directory, archive.file), limit, archive.bytes, {offset:level.offset,size,name:level.file});
+}
+
+function loadLevel(directory, api, level, archive) {
+  const bytes = readLevelBytes(directory, level, archive);
   return { data:api.decodeGaussianChunkPayload(bytes, level.splats, level.encoding ?? 'raw'), bytes:bytes.length };
 }
 
 function readChunk(directory, api, manifest, chunk) {
   const level = chunk.levels.at(-1);
   if (level.splats > maxRows) throw new RangeError('Editable chunk exceeds the decoded row budget');
-  const { data, bytes } = loadLevel(directory, api, level);
+  const { data, bytes } = loadLevel(directory, api, level, manifest.archive);
   let ids, locked;
   if (chunk.rowIndex) {
     const saved = read(path.join(directory, chunk.rowIndex), 16 * 1024 ** 2);
@@ -287,7 +294,7 @@ function edit(api, kit, manifest, directory, patch) {
       const revision=same?.file===file && same.error===level.error && Boolean(descriptor.footprints)===slots ? same.revision : epoch;
       if (revision!==epoch) reusedLevels.push({chunk:id,level:level.id,file});
       else newContent.push({file,bytes,kind:'payload'});
-      return {...level,file,revision};
+      return {...level,file,revision,...(revision!==epoch && same.offset!==undefined && {offset:same.offset})};
     });
     const styles=new Set();
     if (slots) for (let at=11;at<data.length;at+=stride) if(data[at]) styles.add(data[at]);
@@ -306,4 +313,4 @@ function edit(api, kit, manifest, directory, patch) {
   return { next, report, content:newContent };
 }
 
-module.exports={read,readBytes,loadLevel,index,ensureIndexed,edit,readChunk,publish,json};
+module.exports={read,readBytes,readLevelBytes,loadLevel,index,ensureIndexed,edit,readChunk,publish,json};

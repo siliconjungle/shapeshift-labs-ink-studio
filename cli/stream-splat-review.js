@@ -55,7 +55,7 @@ function makeStream(kit,api,config,{reference=false}={}) {
     startsPerFrame:config.startsPerFrame,concurrency:config.concurrency,guardPixels:reference?0:config.guardPixels,
     projectedError:reference?undefined:{targetPx:config.targetPx,hysteresis:.2},query:()=>description.rows,
     load({chunk,level,input,splats}) {
-      const { data,bytes }=loadLevel(input.directory,api,input.level);
+      const { data,bytes }=loadLevel(input.directory,api,input.level,input.archive);
       const note={chunk,level,file:input.level.file,bytes};
       if ((totalBytes+=bytes)>512*1024**2) throw new RangeError('Review payload read budget exceeded');
       requests.push(note);
@@ -69,7 +69,7 @@ function makeStream(kit,api,config,{reference=false}={}) {
         levels:(reference?chunk.levels.slice(-1):chunk.levels).map(level=>({...level, bytes:level.splats*64+16,
           revision:JSON.stringify([level.revision,level.file,chunk.footprintRevision??(chunk.footprints ?
             JSON.stringify(manifest.footprints??[]):null)]),
-          input:{directory,level,layer:chunk.layer,footprints:chunk.footprints}}))}))};
+          input:{directory,level,archive:manifest.archive,layer:chunk.layer,footprints:chunk.footprints}}))}))};
     },
     async frame(manifest,view) {
       const o={camera:view.camera,lockCamera:true};

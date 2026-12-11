@@ -15,6 +15,7 @@ function inputPath(s) {
 
 function outputPaths(directory, manifest, inputs, outputs) {
   const files=new Set(manifest.chunks.flatMap(chunk=>[chunk.rowIndex,...chunk.levels.map(level=>level.file)]).filter(Boolean));
+  if (manifest.archive) files.add(manifest.archive.file);
   if(outputs.some(file=>path.dirname(file)===directory &&
       (files.has(path.basename(file))||/^(rows|edit)-[a-f0-9]{20}\.json$/.test(path.basename(file)))) ||
       new Set(outputs).size!==outputs.length || outputs.some(file=>inputs.includes(file)))
