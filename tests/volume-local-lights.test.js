@@ -73,3 +73,42 @@ test('the CPU renderer lets sculpted geometry cut a moving cone in perspective a
     assert.deepEqual(open.fog, off.fog);
   }
 });
+
+test('a Fourier spotlight map shares moving smoke attenuation between fog and surfaces', () => {
+  const makeSurfaceLight = require('../cli/area-lights.js').createLighting;
+  let samples = 0;
+  const field = K.procedural.density.bounded({
+    bounds: { min:[1,-2,-2], max:[3,2,2] },
+    sample(_x, _y, _z, t) { samples++; return .25 * (1 + t); }
+  });
+  const projector = { ...spot, surfaceIntensity:6 };
+  const shaded = { ...projector, mediumShadow:{ field, density:2, resolution:8 } };
+  const setup = (light, time = 0) => optics.lighting({ ambient:.11, spots:[light] }, [], { time });
+  const transmission = setup(shaded).locals[0].mediumTransmission;
+  assert.equal(samples, 0, 'the frame map is only built when used');
+  assert.equal(transmission(.5, 0, 0), 1);
+  assert(Math.abs(transmission(2, 0, 0) - Math.exp(-.5)) < 1e-6);
+  assert(Math.abs(transmission(4, 0, 0) - Math.exp(-1)) < 1e-6);
+  const sampled = samples;
+  transmission(4, .1, 0);
+  assert.equal(samples, sampled, 'receivers share the light-space samples');
+  const moved = { ...shaded, at:t => [t * .5, 0, 0] };
+  const next = setup(moved, 1).locals[0].mediumTransmission;
+  assert(Math.abs(next(4, 0, 0) - Math.exp(-2)) < 1e-6);
+  assert.equal(setup({ ...shaded, castsShadow:false }).locals[0].mediumTransmission, undefined);
+  assert.throws(() => setup({ ...shaded, mediumShadow:{ field, resolution:0 } }), /medium shadow/);
+
+  const open = trace(4, 0, { spots:[projector] });
+  const attenuated = trace(4, 0, { spots:[shaded] });
+  assert(attenuated[0] < open[0] * .5);
+  assert.equal(attenuated[3], open[3]);
+  assert.deepEqual(trace(4, 0, { spots:[shaded] }, { localShadows:false }), open);
+
+  function receiver(light, shadow) {
+    const media = setup(light);
+    const surface = makeSurfaceLight([], {}, [], [], { spots:media.surfaceSpots, shadow });
+    return surface.scanSurface([4,0,0], [-1,0,0]).irradiance[0];
+  }
+  assert(Math.abs(receiver(shaded, () => false) / receiver(projector, () => false) - Math.exp(-1)) < 1e-6);
+  assert.equal(receiver(shaded, () => true), 0, 'opaque casters still block the source');
+});

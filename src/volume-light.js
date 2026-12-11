@@ -4,6 +4,7 @@ const VolumeLight = (() => {
   try{cookies=LightCookies;}catch{cookies=require('./light-cookies.js');}
   try{areas=AreaLights;}catch{areas=require('./area-lights.js');}
   const palettes = typeof AtmospherePalette === 'undefined' ? require('./atmosphere-palette.js') : AtmospherePalette;
+  const opacityMap = typeof VolumeOpacityMap === 'undefined' ? require('./volume-opacity-map.js') : VolumeOpacityMap;
   const clouds = typeof CloudField === 'undefined' ? require('./cloud-field.js') : CloudField;
   const clamp = (x, lo, hi) => Math.max(lo, Math.min(hi, x));
   const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
@@ -73,8 +74,14 @@ const VolumeLight = (() => {
       const cookie = light.cookie === undefined || light.cookie === false ? undefined :
         cookieRaster(light.cookie, direction, outer, time, atTime);
       animatedLocals ||= !!cookie?.projection.animated;
-      return { ...source, direction, innerCos: Math.cos(inner * radians), outerCos: Math.cos(outer * radians),
+      const prepared = { ...source, direction, innerCos: Math.cos(inner * radians), outerCos: Math.cos(outer * radians),
         surfaceIntensity, cookie };
+      if (light.mediumShadow !== undefined) {
+        prepared.mediumTransmission = opacityMap.prepare(light.mediumShadow, prepared, outer, time);
+        // The field can depend on time even if the lamp is stationary.
+        animatedLocals ||= Boolean(prepared.mediumTransmission);
+      }
+      return prepared;
     }
     const single = localLights && point ? local(point, 'Point light') : null;
     const pointLights = localLights ? Array.from(points, light => local(light, 'Point light')) : [];
@@ -123,7 +130,7 @@ const VolumeLight = (() => {
     return u * u * (3 - 2 * u) * (light.cookie ? light.cookie(toLight,cosine) : 1);
   }
 
-  function illuminateLocal(light, output, x, y, z, direction, anisotropy, shadow) {
+  function illuminateLocal(light, output, x, y, z, direction, anisotropy, shadow, mediumShadows) {
     if (!light.intensity) return;
     const dx = light.at[0] - x, dy = light.at[1] - y, dz = light.at[2] - z;
     const range = Math.hypot(dx, dy, dz);
@@ -133,7 +140,8 @@ const VolumeLight = (() => {
     if (!weight) return;
     if (shadow && light.castsShadow !== false && shadow(x, y, z, toLight, range)) return;
     const scatter = anisotropy ? phase(anisotropy, dot(direction, toLight)) : 1;
-    const amount = light.intensity * weight * (1 - range / light.radius) ** 2 * scatter;
+    const medium = mediumShadows && light.mediumTransmission ? light.mediumTransmission(x, y, z) : 1;
+    const amount = light.intensity * weight * (1 - range / light.radius) ** 2 * scatter * medium;
     const transmission=light.cookie?.rgb?light.cookie.rgb(toLight):[1,1,1];
     const color = light.paletteField?.apply(amount, light.rgb, [0, 0, 0]) ?? light.rgb;
     for (let i = 0; i < 3; i++) output[i] += color[i] * amount*transmission[i];
@@ -143,9 +151,9 @@ const VolumeLight = (() => {
     const { point, locals, localShadows, localShadow: shadow = media.shadow } = media;
     const localShadow = localShadows === false ? null : shadow;
     if(media.areas?.length){const rgb=areas.evaluate(media.areas,[x,y,z],[0,0,0],[0,0,0],{volume:true,direction,anisotropy,shadow:localShadow?(o,d,s)=>localShadow(...o,d,s):null});for(let k=0;k<3;k++)output[k]+=rgb[k];}
-    if (point) illuminateLocal(point, output, x, y, z, direction, anisotropy, localShadow);
+    if (point) illuminateLocal(point, output, x, y, z, direction, anisotropy, localShadow, localShadows !== false);
     if (locals) for (const light of locals)
-      illuminateLocal(light, output, x, y, z, direction, anisotropy, localShadow);
+      illuminateLocal(light, output, x, y, z, direction, anisotropy, localShadow, localShadows !== false);
   }
 
   function illuminate(volume, output, x, y, z, direction, media, visibility) {

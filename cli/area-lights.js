@@ -87,7 +87,8 @@ function createLighting(lights, world, data, alpha, { spots = [], shadow, cutout
           if (shadow ? shadow(...origin,toLight,stop) : occludes(sources,origin,toLight,stop-spotBias)) continue;
         }
       }
-      const level = light.surfaceIntensity*weight*receive*(1-distance/light.radius)**2;
+      const medium = light.mediumTransmission ? light.mediumTransmission(point[0], point[1], point[2]) : 1;
+      const level = light.surfaceIntensity*weight*receive*(1-distance/light.radius)**2*medium;
       const projected=light.cookie?.rgb?light.cookie.rgb(direction):[1,1,1];
       for (let c=0;c<3;c++) rgb[c]+=light.tint[c]*level*projected[c];
     }
