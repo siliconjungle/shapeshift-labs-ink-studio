@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ink Studio Mesh Stream</title>
+<style>
+  :root { color-scheme: dark; background: #181b23; color: #ebe7dd; font: 15px system-ui, sans-serif; }
+  body { margin: 0 auto; max-width: 960px; padding: 24px; }
+  canvas { display: block; width: 100%; aspect-ratio: 4 / 3; background: #191d25; touch-action: none; }
+  h1 { font-size: 1.3rem; }
+  p { line-height: 1.5; }
+  output { display: block; font-variant-numeric: tabular-nums; margin-top: 12px; }
+</style>
+<h1>Opaque mesh stream</h1>
+<canvas id="view" width="640" height="480" aria-label="Streamed mesh preview"></canvas>
+<p>Drag to orbit or scroll to zoom. Use the arrow keys to orbit and + or − to zoom.</p>
+<output id="status" aria-live="polite">Loading mesh</output>
+<script src="../../dist/ink-studio.browser.js"></script>
+<script type="module" src="./demo.mjs"></script>
+</html>

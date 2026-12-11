@@ -425,6 +425,15 @@ reuse archived levels and publish changed levels as loose files. Rerun
 the archive command to consolidate those changes for deployment.
 [Virtual Mesh static streaming](https://github.com/ericflo/webgpu-virtual-mesh/blob/563e2b04bdfeeb52ebbcc7da6d061f2a433a4167/ARCHITECTURE.md)
 
+Use `--bootstrap-bytes 65536` to embed up to 64 KiB of coarse payloads
+for the manifest's opening camera. The exporter favors chunks with larger
+projected coverage. Supply `--width`, `--height`, or `--ortho` to match
+the opening viewport. The streaming loader uses these bytes when the
+camera admits the corresponding chunks. It defaults to coarse-first
+loading for an inline preview and accepts `coarseFirst: false` to
+override that choice. Use a zero budget for a manifest whose readers
+usually start from unrelated views.
+
 After creating a WebGPU renderer and loading Ink's browser toolkit:
 
 ```js
@@ -443,6 +452,15 @@ const stream = createGaussianChunkStream(renderer, KIT, manifest, {
 const report = await stream.render(context.getCurrentTexture(), { yaw: .5, profile: true });
 console.log(report.stream);
 ```
+
+For frequent chunk turnover, pass `chunkArenaBytes` to
+`createGaussianSplatRenderer` to reserve a shared GPU buffer. Resident
+chunks use aligned ranges that become available when a chunk is released.
+Chunks that cannot fit a free range use their own buffer. Transient
+chunks and cloth use dedicated buffers. `renderer.chunkArenaStats()`
+reports allocated and peak range bytes, allocation count, and fallback
+count. The reserve grows GPU memory use when a scene keeps few chunks
+resident, so size it against a measured streaming budget.
 
 Advance by rendering frames as the camera moves and while the shot has
 pending loads. The renderer uploads each admitted chunk as it arrives,
@@ -516,6 +534,47 @@ python3 -m http.server 8180 --bind 127.0.0.1
 Open [Glasswater Transect](http://127.0.0.1:8180/examples/gaussian-stream/)
 and play the dolly or scrub the camera. The receipt shows the resident
 chunks, draw tiers, memory, visible splats, and per-layer limits.
+
+## Stream an opaque triangle mesh
+
+Pack a triangulated PLY with XYZ positions and optional RGB and normals.
+The packer groups nearby faces, simplifies each group at several levels,
+and fixes shared vertices to the same positions and attributes at every
+level. Existing open edges stay in place. The packer samples each
+simplified surface against the original to estimate its projected
+error. The browser can show neighboring chunks at different levels
+while loading higher detail for the current view.
+
+```sh
+npm run build
+node scripts/pack-opaque-mesh.mjs scan.ply /tmp/ink-mesh-pack
+python3 -m http.server 8180 --bind 127.0.0.1
+```
+
+Put the generated pack under your web root and open the
+[opaque mesh viewer](../examples/opaque-mesh-stream/index.html).
+Supply its manifest URL with `?manifest=/path/to/manifest.json`.
+The defaults use a five-unit extent and up to 2,048 triangles per
+chunk before simplification. Use `--size`, `--chunk-triangles`, and
+`--ratios` to set the extent, chunk size, and tiers.
+
+```js
+import { createOpaqueMeshChunkStream } from './webgpu.mjs';
+
+const url = new URL('./packs/scan/manifest.json', location.href);
+const manifest = await (await fetch(url)).json();
+const stream = await createOpaqueMeshChunkStream(device, KIT, manifest, {
+  url, format, budgetBytes: 32 * 1024 * 1024, maxTriangles: 500000,
+  projectedError: { targetPx: 1.5, hysteresis: .15 }
+});
+const receipt = stream.render(context.getCurrentTexture(), { yaw: .5 });
+console.log(receipt.triangles, receipt.bytes);
+```
+
+Advance the stream each frame while the camera moves or chunks are
+loading. Call `stream.dispose()` to release its GPU resources. The
+preview shades vertex colors with a directional light. For textured
+reconstructions and residual splats, see [Scan to mesh](scan-to-mesh.md).
 
 ## Inspect a patch while orbiting
 

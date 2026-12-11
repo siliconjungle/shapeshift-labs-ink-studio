@@ -5,6 +5,7 @@ import { makeCamera } from '../webgl/view.mjs';
 import { createRadixSorter, radixInputMinimum, radixVisibleMinimum } from './gaussian-radix.mjs';
 import { createGaussianTiles, gaussianTileSize } from './gaussian-tiles.mjs';
 import { createGaussianVisibility } from './gaussian-visibility.mjs';
+import { createGaussianChunkArena } from './gaussian-chunk-arena.mjs';
 import { inspectPackedGaussianChunk } from '../gaussian-packed-chunk.mjs';
 import { sortTile, mergeTile, projectionShader, dispatchShader, sortingShader, mergeDepthShader,
   rasterShader, resolveShader } from './gaussian-shaders.mjs';
@@ -41,11 +42,15 @@ function stagesFor(capacity) {
   return stages;
 }
 
-export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm', pointAdapter, contours = pointAdapter?.contours ?? false } = {}) {
+export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm', pointAdapter,
+  contours = pointAdapter?.contours ?? false, chunkArenaBytes = 0 } = {}) {
   if (!device?.createComputePipelineAsync || !globalThis.GPUBufferUsage)
     throw new TypeError('A WebGPU device is required');
   const usage = GPUBufferUsage;
   const { limits, queue } = device;
+  if (!Number.isSafeInteger(chunkArenaBytes) || chunkArenaBytes < 0 || chunkArenaBytes % 4 || chunkArenaBytes > limits.maxBufferSize)
+    throw new RangeError('Gaussian chunk arena must fit the WebGPU device buffer limit');
+  const arena = chunkArenaBytes ? createGaussianChunkArena(device, chunkArenaBytes) : undefined;
   const canTile = (format === 'rgba8unorm' || format === 'bgra8unorm') && !pointAdapter &&
     limits.maxComputeInvocationsPerWorkgroup >= gaussianTileSize ** 2 &&
     limits.maxComputeWorkgroupSizeX >= gaussianTileSize && limits.maxComputeWorkgroupSizeY >= gaussianTileSize;
@@ -174,6 +179,13 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     });
   }
 
+  function pointStorage(label, bytes, shared) {
+    const pooled = shared && arena?.allocate(bytes);
+    if (pooled) return pooled;
+    const points = buffer(label, bytes, usage.STORAGE | usage.COPY_DST);
+    return { points, buffer:points, offset:0, release:() => points.destroy() };
+  }
+
   function createFootprintAtlas(styles,api) {
     assertOpen();
     if (!Array.isArray(styles) || styles.length>64 || !api?.prepare || !api.field || api.resolution!==128)
@@ -209,14 +221,14 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     if (capacity > maxSplats)
       throw new RangeError('Gaussian cloud exceeds this WebGPU device limit of ' + maxSplats + ' splats');
     const bytes = gaussianChunkBytes(capacity);
-    const points = buffer('Gaussian resident chunk', bytes, usage.STORAGE | usage.COPY_DST);
+    const began = performance.now();
+    const storage = pointStorage('Gaussian resident chunk', bytes, !transient);
     try {
-      const began = performance.now();
-      queue.writeBuffer(points, 0, Uint32Array.of(order, Number(footprints), count, 0));
-      queue.writeBuffer(points, gaussianChunkBytes(0), data);
-      return attachChunk({ points, footprints, capacity, count, transient }, order, bytes, began);
+      queue.writeBuffer(storage.buffer, storage.offset, Uint32Array.of(order, Number(footprints), count, 0));
+      queue.writeBuffer(storage.buffer, storage.offset + gaussianChunkBytes(0), data);
+      return attachChunk({ ...storage, footprints, capacity, count, transient }, order, bytes, began);
     } catch (error) {
-      points.destroy();
+      storage.release();
       throw error;
     }
   }
@@ -226,7 +238,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
       if (chunks.delete(handle)) {
         invalidateProjection(handle);
         slot.cloth?.dispose();
-        slot.points.destroy();
+        slot.release();
       }
     } });
     chunks.set(handle, slot);
@@ -242,17 +254,18 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     if (!Number.isInteger(count) || count < 1 || count > maxSplats)
       throw new RangeError('Cloth Gaussian count exceeds this WebGPU device limit or is empty');
     const bytes = gaussianChunkBytes(count);
-    const points = buffer('Resident cloth Gaussian rows', bytes, usage.STORAGE | usage.COPY_DST);
+    const storage = pointStorage('Resident cloth Gaussian rows', bytes, false);
+    const { points } = storage;
     let cloth;
     try {
       clothPipeline ??= createGaussianCloth(device);
       cloth = clothPipeline.prepare(binding, points);
       queue.writeBuffer(points, 0, Uint32Array.of(order, 0, count, 0));
       cloth.update(positions);
-      return attachChunk({ points, count, transient: true, cloth }, order, bytes + cloth.bytes, began);
+      return attachChunk({ ...storage, count, transient: true, cloth }, order, bytes + cloth.bytes, began);
     } catch (error) {
       cloth?.dispose();
-      points.destroy();
+      storage.release();
       throw error;
     }
   }
@@ -274,21 +287,13 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     const { shapes } = inspectPackedGaussianChunk(data,count);
     const bytes = data.byteLength;
     if (count > maxSplats || bytes > maxStorage) throw new RangeError('Packed Gaussian chunk exceeds the WebGPU device limit');
-    const points = buffer('Packed resident Gaussian chunk', bytes, usage.STORAGE | usage.COPY_DST);
+    const storage = pointStorage('Packed resident Gaussian chunk', bytes, true);
     try {
-      queue.writeBuffer(points, 0, data);
-      queue.writeBuffer(points, 0, Uint32Array.of(order, Number(footprints), count, shapes));
-      const cpuMs = performance.now() - began;
-      const handle = Object.freeze({ count, order, bytes, cpuMs, dispose() {
-        if (chunks.delete(handle)) {
-          invalidateProjection(handle);
-          points.destroy();
-        }
-      } });
-      chunks.set(handle, { points, footprints, count, packed: true });
-      return handle;
+      queue.writeBuffer(storage.buffer, storage.offset, data);
+      queue.writeBuffer(storage.buffer, storage.offset, Uint32Array.of(order, Number(footprints), count, shapes));
+      return attachChunk({ ...storage, footprints, count, packed:true }, order, bytes, began);
     } catch (error) {
-      points.destroy();
+      storage.release();
       throw error;
     }
   }
@@ -305,8 +310,8 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     if (!slot || slot.packed || slot.cloth || !(data instanceof Float32Array) || !Number.isInteger(count) || count > slot.capacity)
       throw new TypeError('Supply packed Gaussian records that fit the resident allocation');
     invalidateProjection(handle);
-    if (count) queue.writeBuffer(slot.points, gaussianChunkBytes(0), data);
-    if (count !== slot.count) queue.writeBuffer(slot.points, 8, Uint32Array.of(count));
+    if (count) queue.writeBuffer(slot.buffer, slot.offset + gaussianChunkBytes(0), data);
+    if (count !== slot.count) queue.writeBuffer(slot.buffer, slot.offset + 8, Uint32Array.of(count));
     slot.count = count;
     return data.byteLength;
   }
@@ -857,6 +862,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     if (disposed) return;
     disposed = true;
     for (const handle of chunks.keys()) handle.dispose();
+    arena?.dispose();
     for (const handle of atlases.keys()) handle.dispose();
     emptyAtlas.destroy();
     tileRaster?.dispose();
@@ -871,5 +877,6 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     resolved?.destroy();
   }
   return Object.freeze({ setWorld, render, uploadChunk, uploadPackedChunk, updateChunk, uploadClothChunk, updateClothChunk,
+    ...(arena && { chunkArenaStats:arena.stats }),
     createFootprintAtlas, renderChunks, dispose, format, maxSplats, timestamps: timed, chunkVisibility: !pointAdapter });
 }
