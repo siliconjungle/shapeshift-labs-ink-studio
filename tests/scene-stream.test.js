@@ -150,6 +150,40 @@ test('coarse-first streams skip previews when the selected tier needs their resi
   } finally { stream.dispose(); }
 });
 
+test('resident detail bridges a downgrade when both payloads fit', async () => {
+  const row=chunk('wall',0,2), loads=[], base=[];
+  const stream=createSceneStream({ budgetBytes:180, maxSplats:120, retainDetail:true, coarseFirst:true,
+    query:()=>[row],
+    load(level) {
+      loads.push(level.level);
+      if(level.level==='detail') return { count:120 };
+      return new Promise(resolve=>base.push(resolve));
+    }
+  });
+  try {
+    const near={place:'garden',camera};
+    stream.advance(near);
+    await tick();
+    base.shift()({count:60});
+    await stream.ready();
+    stream.advance(near);
+    await tick();
+    assert.equal(stream.stats().bytes,120);
+
+    const far={...near,camera:{...camera,observer:[0,1,20]}};
+    const fallback=stream.advance(far);
+    assert.equal(fallback.budget.drawSplats,120);
+    assert(fallback.views[0].entries[0].fallback);
+    assert.equal(fallback.views[0].entries[0].level,'detail');
+    await tick();
+    assert.deepEqual(loads,['base','detail','base']);
+    assert.equal(stream.stats().bytes+stream.stats().reservedBytes,180);
+    base.shift()({count:60});
+    await stream.ready();
+    assert.deepEqual(drawn(stream),[['main',['wall/base']]]);
+  } finally { stream.dispose(); }
+});
+
 test('pixel feedback prioritizes fine requests and preserves coarse coverage', async () => {
   const loads = [];
   const rows = ['prefetch-a', 'prefetch-b', 'hidden', 'few-pixels', 'many-pixels', 'selected']

@@ -558,6 +558,16 @@ The defaults use a five-unit extent and up to 2,048 triangles per
 chunk before simplification. Use `--size`, `--chunk-triangles`, and
 `--ratios` to set the extent, chunk size, and tiers.
 
+Use `--group-chunks 4` to bake coarser levels across spatial groups.
+The simplifier can remove edges inside a group and keeps the exterior
+positions and attributes fixed. The browser chooses the grouped level
+by projected error and replaces it once all finer chunks in the group
+are ready. Nearby and distant groups can use different levels in the
+same frame. The argument accepts 2, 4, or 8, or 0 for individual
+chunks. Larger groups can save draws at a distance and make each
+refinement load more geometry at once. Allow room for both levels
+in the resident byte budget to keep coverage during a transition.
+
 The packer uses local 16-bit indices by default. The browser also
 loads existing packs with 32-bit indices. Use `--index-format uint32`
 when building a pack for an older viewer.

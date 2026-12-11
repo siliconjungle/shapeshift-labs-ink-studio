@@ -20,18 +20,33 @@ function include(box, point) {
   }
 }
 
-function partition(faces, centers, limit, output) {
+function partition(faces, centers, limit, output, groupLimit, groups) {
   if (faces.length <= limit) {
     output.push(faces);
     return;
   }
+  const group = groupLimit && faces.length <= limit*groupLimit;
+  const first = output.length, nextLimit = group ? 0 : groupLimit;
   const box=bounds();
   for (const face of faces) include(box,centers[face]);
   const extent=box.max.map((end,axis)=>end-box.min[axis]), axis=extent.indexOf(Math.max(...extent));
   faces.sort((a,b)=>centers[a][axis]-centers[b][axis] || a-b);
   const mid=faces.length>>>1;
-  partition(faces.slice(0,mid),centers,limit,output);
-  partition(faces.slice(mid),centers,limit,output);
+  partition(faces.slice(0,mid),centers,limit,output,nextLimit,groups);
+  partition(faces.slice(mid),centers,limit,output,nextLimit,groups);
+  if (group) groups.push({ first, end:output.length });
+}
+
+function sharedVertices(regions, faces, count, owners) {
+  const owner=new Uint32Array(count), shared=new Uint8Array(count);
+  regions.forEach((region,index)=>{
+    const part=owners ? owners[index] : index+1;
+    for (const face of region) for (const vertex of faces[face]) {
+      if (owner[vertex] && owner[vertex]!==part) shared[vertex]=1;
+      owner[vertex]=part;
+    }
+  });
+  return shared;
 }
 
 function payload(positions, triangles, sources, normals, colors, indexFormat) {
@@ -105,6 +120,7 @@ function makeLevel(part, points, normals, colors, ratio, geometry, V, indexForma
     const simplified=geometry.simplifyQEM({points:initial,triangles},{ratio,locked});
     positions=simplified.points;
     result=simplified.triangles;
+    if (positions.length>65536) return null;
     representative=new Array(positions.length);
     const best=new Float64Array(positions.length).fill(Infinity);
     simplified.pointMap.forEach((target,index)=>{
@@ -117,7 +133,9 @@ function makeLevel(part, points, normals, colors, ratio, geometry, V, indexForma
   return {triangles:result.length,vertices,error,bytes,positions};
 }
 
-export function writeMeshPack(mesh, output, { trianglesPerChunk = 2048, size = 5, ratios = [.24,.50,1], indexFormat = 'uint16' } = {}) {
+export function writeMeshPack(mesh, output, {
+  trianglesPerChunk = 2048, size = 5, ratios = [.24,.50,1], indexFormat = 'uint16', groupChunks = 0
+} = {}) {
   const { positions, indices, colors, normals:authoredNormals } = mesh ?? {};
   if (!(positions instanceof Float32Array) || positions.length < 9 || positions.length % 3 ||
       !(indices instanceof Uint32Array) || !indices.length || indices.length%3 ||
@@ -126,7 +144,7 @@ export function writeMeshPack(mesh, output, { trianglesPerChunk = 2048, size = 5
       !Number.isSafeInteger(trianglesPerChunk) || trianglesPerChunk<16 || trianglesPerChunk>16384 ||
       !Number.isFinite(size) || size<=0 || size>10000 || !Array.isArray(ratios) || !ratios.length ||
       ratios.length>16 || ratios.at(-1)!==1 || ratios.some((ratio,i)=> !Number.isFinite(ratio) || ratio<.01 || ratio<=(ratios[i-1]??0)) ||
-      (indexFormat!=='uint16' && indexFormat!=='uint32'))
+      (indexFormat!=='uint16' && indexFormat!=='uint32') || ![0,2,4,8].includes(groupChunks))
     throw new TypeError('Expected indexed XYZ triangles, optional RGB/normals, and increasing mesh LOD ratios ending in 1');
   const count=positions.length/3;
   const {KIT:{V,procedural:{geometry}}}=ink.load();
@@ -156,35 +174,65 @@ export function writeMeshPack(mesh, output, { trianglesPerChunk = 2048, size = 5
     if (!Number.isFinite(length)) throw new RangeError('Invalid mesh normal');
     return length>0 ? normal.map(value=>value/length) : [0,1,0];
   });
-  const regions=[];
-  partition(faces.map((_,i)=>i),centers,trianglesPerChunk,regions);
+  const regions=[], parentRegions=[];
+  partition(faces.map((_,i)=>i),centers,trianglesPerChunk,regions,groupChunks,parentRegions);
   if (regions.length>65536) throw new RangeError('Opaque mesh pack exceeds the chunk limit');
-  const owner=new Uint32Array(count), shared=new Uint8Array(count);
-  regions.forEach((region,index)=>{
-    for (const face of region) for (const vertex of faces[face]) {
-      if (owner[vertex] && owner[vertex]!==index+1) shared[vertex]=1;
-      owner[vertex]=index+1;
-    }
-  });
+  const shared=sharedVertices(regions,faces,count);
   const release=batch.claim(output,'Opaque mesh pack');
   try {
     mkdirSync(output,{recursive:true});
+    function writeLevel(id, box, result, error) {
+      const {vertices,triangles,bytes,positions}=result;
+      positions.forEach(point=>include(box,point.map(Math.fround)));
+      const file=id+'-'+hashes.shortHash(bytes)+'.imc';
+      files.write(path.join(output,file),bytes);
+      return {file,vertices,triangles,error,bytes:bytes.length,indexFormat};
+    }
     const chunks=regions.map((faceset,index)=>{
       const id='part-'+index, box=bounds(), levels=[];
       const part={faces:faceset.map(face=>faces[face]),shared};
       for (const ratio of ratios.slice().reverse()) {
-        const {vertices,triangles,error,bytes,positions}=makeLevel(part,points,normals,colors,ratio,geometry,V,indexFormat);
+        const level=makeLevel(part,points,normals,colors,ratio,geometry,V,indexFormat);
+        if (!level) continue;
         const finer=levels[0];
-        if (finer && (finer.bytes<=bytes.length || finer.triangles<=triangles)) continue;
-        positions.forEach(point=>include(box,point.map(Math.fround)));
-        const file=id+'-'+hashes.shortHash(bytes)+'.imc';
-        files.write(path.join(output,file),bytes);
-        levels.unshift({file,vertices,triangles,error:Math.max(error,finer?.error??0),bytes:bytes.length,indexFormat});
+        if (finer && (finer.bytes<=level.bytes.length || finer.triangles<=level.triangles)) continue;
+        levels.unshift(writeLevel(id,box,level,Math.max(level.error,finer?.error??0)));
       }
       return {id,bounds:box,levels};
     });
+    const groups=[];
+    if (parentRegions.length) {
+      const owners=Uint32Array.from(regions,(_,i)=>i+1);
+      parentRegions.forEach(({first,end})=>owners.fill(first+1,first,end));
+      const shared=sharedVertices(regions,faces,count,owners);
+      for (const {first,end} of parentRegions) {
+        const children=chunks.slice(first,end), base=children.map(chunk=>chunk.levels[0]);
+        const part={faces:regions.slice(first,end).flatMap(region=>region.map(face=>faces[face])),shared};
+        const bound={triangles:base.reduce((sum,part)=>sum+part.triangles,0),
+          bytes:base.reduce((sum,part)=>sum+part.bytes,0),error:Math.max(...base.map(part=>part.error))};
+        const coarse=[];
+        let triangles=bound.triangles, bytes=bound.bytes;
+        for (const ratio of [ratios[0]*.9,ratios[0]*.5]) {
+          const level=makeLevel(part,points,normals,colors,ratio,geometry,V,indexFormat);
+          if (!level || level.triangles>=triangles || level.bytes.length>=bytes) continue;
+          const error=Math.max(level.error,bound.error);
+          if (coarse[0]?.error>=error) coarse.shift();
+          coarse.unshift({level,error});
+          triangles=level.triangles;
+          bytes=level.bytes.length;
+        }
+        if (!coarse.length) continue;
+        const id='group-'+first, box=bounds();
+        for (const child of children) {
+          include(box,child.bounds.min);
+          include(box,child.bounds.max);
+        }
+        const levels=coarse.map(({level,error})=>writeLevel(id,box,level,error));
+        groups.push({id,bounds:box,children:children.map(chunk=>chunk.id),levels});
+      }
+    }
     const manifest={schema:meshChunkSchema,world:{bg:[25,29,37],radius:size,
-      cam:{target:[0,0,0],yaw:.35,pitch:.18,dist:size*1.65}},chunks};
+      cam:{target:[0,0,0],yaw:.35,pitch:.18,dist:size*1.65}},chunks,...(groups.length && {groups})};
     inspectMeshChunkManifest(manifest);
     files.json(path.join(output,'manifest.json'),manifest);
     return manifest;
@@ -194,12 +242,13 @@ export function writeMeshPack(mesh, output, { trianglesPerChunk = 2048, size = 5
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   try {
     const {positionals,values}=parseArgs({allowPositionals:true,options:{
-      'chunk-triangles':{type:'string'}, size:{type:'string'}, ratios:{type:'string'}, 'index-format':{type:'string'} }});
+      'chunk-triangles':{type:'string'}, size:{type:'string'}, ratios:{type:'string'}, 'index-format':{type:'string'},
+      'group-chunks':{type:'string'} }});
     if (positionals.length!==2)
-      throw new Error('Usage: node scripts/pack-opaque-mesh.mjs mesh.ply output [--chunk-triangles 2048] [--size 5] [--ratios .24,.5,1] [--index-format uint16|uint32]');
+      throw new Error('Usage: node scripts/pack-opaque-mesh.mjs mesh.ply output [--chunk-triangles 2048] [--size 5] [--ratios .24,.5,1] [--index-format uint16|uint32] [--group-chunks 2|4|8]');
     const manifest=writeMeshPack(readMeshPly(readFileSync(positionals[0])),positionals[1],{
       trianglesPerChunk:Number(values['chunk-triangles']??2048),size:Number(values.size??5),
-      ratios:values.ratios?.split(',').map(Number),indexFormat:values['index-format']
+      ratios:values.ratios?.split(',').map(Number),indexFormat:values['index-format'],groupChunks:Number(values['group-chunks']??0)
     });
     console.log(manifest.chunks.length+' chunks → '+path.join(positionals[1],'manifest.json'));
   } catch (error) {

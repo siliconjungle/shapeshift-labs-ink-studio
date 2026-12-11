@@ -38,9 +38,10 @@ try {
   function frame() {
     if (lost) return;
     try {
-      const {triangles,bytes,ready,admitted,failures}=stream.render(context.getCurrentTexture(),camera);
+      const {triangles,draws,bytes,ready,admitted,failures}=stream.render(context.getCurrentTexture(),camera);
       paint(failures.length ? failures[0].message :
-        triangles.toLocaleString()+' triangles · '+(bytes/1048576).toFixed(1)+' MiB resident · '+ready+' of '+admitted+' chunks');
+        triangles.toLocaleString()+' triangles · '+draws+' draws · '+(bytes/1048576).toFixed(1)+' MiB resident · '+
+        ready+' of '+admitted+' regions ready');
       requestAnimationFrame(frame);
     } catch (error) { stream.dispose(); paint(error.message); }
   }

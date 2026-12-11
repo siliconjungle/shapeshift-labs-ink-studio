@@ -7,18 +7,19 @@ const id = value => typeof value === 'string' && /^[a-zA-Z0-9_-]{1,96}$/.test(va
 const xyz = value => Array.isArray(value) && value.length === 3 && Array.from(value).every(Number.isFinite);
 
 export function inspectMeshChunkManifest(manifest) {
-  const { schema, world, chunks, archive } = manifest ?? {};
+  const { schema, world, chunks, archive, groups = [] } = manifest ?? {};
   if (schema !== meshChunkSchema || !xyz(world?.cam?.target) || !xyz(world.bg) ||
       !world.bg.every(value => value >= 0 && value <= 255) ||
       ![world.cam.yaw, world.cam.pitch, world.cam.dist, world.radius].every(Number.isFinite) ||
-      world.cam.dist <= 0 || world.radius <= 0 || !Array.isArray(chunks) || !chunks.length || chunks.length > 65536)
+      world.cam.dist <= 0 || world.radius <= 0 || !Array.isArray(chunks) || !chunks.length || chunks.length > 65536 ||
+      !Array.isArray(groups) || groups.length > chunks.length/2)
     throw new TypeError('Invalid opaque mesh stream manifest');
   if (archive !== undefined && (!archive || typeof archive.file !== 'string' ||
       !/^mesh-archive-[a-f0-9]{20}\.bin$/.test(archive.file) ||
       !Number.isSafeInteger(archive.bytes) || archive.bytes < 1))
     throw new TypeError('Invalid opaque mesh archive');
   const names = new Set(), files = new Set(), ranges = [];
-  for (const chunk of chunks) {
+  for (const chunk of [...chunks,...groups]) {
     if (!id(chunk?.id) || names.has(chunk.id) || !xyz(chunk.bounds?.min) || !xyz(chunk.bounds.max) ||
         chunk.bounds.min.some((value, axis) => value > chunk.bounds.max[axis]) ||
         !Array.isArray(chunk.levels) || !chunk.levels.length || chunk.levels.length > 16)
@@ -40,6 +41,27 @@ export function inspectMeshChunkManifest(manifest) {
         ranges.push(level);
       } else if (level.offset !== undefined) throw new TypeError('Opaque mesh level has an offset without an archive');
       previous = level;
+    }
+  }
+  if (groups.length) {
+    const leaves = new Map(chunks.map(chunk => [chunk.id,chunk]));
+    const grouped = new Set();
+    for (const { children, bounds, levels } of groups) {
+      if (!Array.isArray(children) || children.length<2 || children.length>8 || levels.length>2)
+        throw new RangeError('Opaque mesh groups need up to two levels and two to eight leaf chunks');
+      const finest=levels.at(-1);
+      let bytes=0, triangles=0;
+      for (const child of children) {
+        const leaf=leaves.get(child);
+        if (!leaf || grouped.has(child) || leaf.bounds.min.some((value,axis)=>
+          value<bounds.min[axis] || leaf.bounds.max[axis]>bounds.max[axis]) || finest.error<leaf.levels[0].error)
+          throw new RangeError('Opaque mesh groups must cover distinct leaf chunks with monotonic error');
+        grouped.add(child);
+        bytes+=leaf.levels[0].bytes;
+        triangles+=leaf.levels[0].triangles;
+      }
+      if (finest.bytes>=bytes || finest.triangles>=triangles)
+        throw new RangeError('An opaque mesh group must cost less than its leaf chunks');
     }
   }
   ranges.sort((a,b) => a.offset - b.offset);
