@@ -42,10 +42,16 @@ export async function createOpaqueMeshChunkStream(device, toolkit, manifest, {
   const parents = groups.map(group => {
     const parent = row(group);
     const children = group.children.map(id => leaves.get(id));
-    const tiers = Math.min(16-parent.levels.length, Math.max(...children.map(child => child.levels.length)));
+    // Refine the children that exceed each error threshold independently.
+    const finest = children.map(child=>child.levels.at(-1));
+    const floor = Math.max(...finest.map(level=>level.error));
+    const errors = [...new Set(children.flatMap(child => child.levels.map(level => level.error)))]
+      .filter(error=>error>=floor).sort((a,b)=>b-a);
+    const cuts = errors.map(error => children.map(child => child.levels.find(level => level.error<=error)));
+    if (finest.some((level,i)=>level!==cuts.at(-1)[i])) cuts.push(finest);
+    const tiers = Math.min(16-parent.levels.length, cuts.length);
     for (let tier=0; tier<tiers; tier++) {
-      const levels = children.map(child => child.levels[tiers===1 ? 0 :
-        Math.round(tier*(child.levels.length-1)/(tiers-1))]);
+      const levels = cuts[tiers===1 ? 0 : Math.round(tier*(cuts.length-1)/(tiers-1))];
       const id = group.id+'/children/'+tier;
       parent.levels.push({id,revision:id,bytes:levels.reduce((sum,level)=>sum+level.bytes,0),
         splats:levels.reduce((sum,level)=>sum+level.splats,0),error:Math.max(...levels.map(level=>level.error)),
