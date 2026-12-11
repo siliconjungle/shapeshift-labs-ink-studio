@@ -2,8 +2,8 @@ import { captureStreamingCamera, makeCamera } from '../webgl/view.mjs';
 import { inspectMeshChunkManifest, inspectMeshChunkPayload, meshVertexBytes, meshIndexBytes } from '../mesh-chunks.mjs';
 import { createGaussianChunkInterest } from './gaussian-interest.mjs';
 import { createChunkPayloadReader } from './chunk-payload-reader.mjs';
+import { opaqueDepthFormat as depthFormat, validateOpaqueDepth } from './opaque-depth.mjs';
 
-const depthFormat = 'depth24plus';
 const shader = `
 struct Camera { view: mat4x4f, projection: mat4x4f }
 @group(0) @binding(0) var<uniform> camera: Camera;
@@ -54,7 +54,7 @@ export async function createOpaqueMeshChunkStream(device, toolkit, manifest, {
     depthStencil:{ format:depthFormat, depthWriteEnabled:true, depthCompare:'less' }
   });
   let loadedBytes = 0, uploads = 0, disposed = false, depth;
-  let current, currentSelection, currentObserver, draw, drawEntries = [];
+  let current, currentWidth, currentHeight, currentSelection, currentObserver, draw, drawEntries = [];
   const planner = chunks.createSceneStream({
     budgetBytes,maxSplats:maxTriangles,projectedError,startsPerFrame,concurrency,guardPixels,coarseFirst,
     maxCandidates:65536,maxPortals:0,query:(_view,planes,guard)=>interest.query(planes,guard),
@@ -110,22 +110,25 @@ export async function createOpaqueMeshChunkStream(device, toolkit, manifest, {
     return draw;
   }
 
-  function render(target, {background = manifest.world.bg, backgroundAlpha = 1, selected = [], ...frame} = {}) {
+  function render(target, {background = manifest.world.bg, backgroundAlpha = 1, selected = [], opaqueDepth, ...frame} = {}) {
     if (disposed) throw new Error('Opaque mesh stream is disposed');
     if (!target || target.format!==format || target.sampleCount!==1 || target.dimension!=='2d' ||
         target.depthOrArrayLayers!==1 || !(target.usage & GPUTextureUsage.RENDER_ATTACHMENT))
       throw new TypeError('Supply a single-sampled 2D target in the opaque mesh stream format');
+    if (opaqueDepth !== undefined) validateOpaqueDepth(opaqueDepth, target);
     const {width,height}=target, {world}=manifest;
     const {snapshot,camera}=captureStreamingCamera(world,frame,width,height);
     const {view,projection}=makeCamera(world,{cameraSnapshot:snapshot},width,height);
-    const sameCamera = current && width===depth?.width && height===depth.height &&
+    const sameCamera = current && width===currentWidth && height===currentHeight &&
       view.every((value,i)=>value===uniforms[i]) && projection.every((value,i)=>value===uniforms[i+16]);
     if (!sameCamera) {
       uniforms.set(view);
       uniforms.set(projection,16);
       device.queue.writeBuffer(cameraBuffer,0,uniforms);
+      currentWidth=width;
+      currentHeight=height;
     }
-    if (depth?.width!==width || depth.height!==height) {
+    if (!opaqueDepth && (depth?.width!==width || depth.height!==height)) {
       const next=device.createTexture({label:'Opaque mesh depth',size:[width,height],format:depthFormat,
         usage:GPUTextureUsage.RENDER_ATTACHMENT});
       depth?.destroy();
@@ -145,12 +148,14 @@ export async function createOpaqueMeshChunkStream(device, toolkit, manifest, {
     const encoder=device.createCommandEncoder();
     const pass=encoder.beginRenderPass({label:'Draw streamed opaque mesh',colorAttachments:[{
       view:target.createView(), loadOp:'clear', storeOp:'store', clearValue:[...background.map(channel=>channel/255),backgroundAlpha]
-    }],depthStencilAttachment:{view:depth.createView(),depthClearValue:1,depthLoadOp:'clear',depthStoreOp:'discard'}});
+    }],depthStencilAttachment:{view:(opaqueDepth??depth).createView({mipLevelCount:1}),
+      depthClearValue:1,depthLoadOp:'clear',depthStoreOp:opaqueDepth?'store':'discard'}});
     pass.executeBundles([bundle]);
     pass.end();
     device.queue.submit([encoder.finish()]);
     return {triangles,visible:current.budget.visible,admitted:current.budget.admitted,ready:current.budget.ready,
       loadedBytes,uploads,bytes:planner.stats().bytes,failures:planner.failures(),
+      ...(opaqueDepth && {cameraSnapshot:snapshot}),
       chunks:entries.map(({chunk,level,errorPx})=>({chunk,level,errorPx}))};
   }
   return Object.freeze({render,ready:planner.ready,retry:planner.retry,dispose() {

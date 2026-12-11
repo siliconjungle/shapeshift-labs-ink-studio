@@ -438,7 +438,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 }
 `;
 
-export const rasterShader = (ray = false, local = false, contours = false, art = contours, pixelArea = false, preview = false, visibility = false) =>
+export const rasterShader = (ray = false, local = false, contours = false, art = contours, pixelArea = false, preview = false,
+  visibility = false, opaqueDepth = false) =>
   camera(ray, local, contours, art) + (local ? captureTransparency : '') + (pixelArea ? pixelAreaShader : '') + /* wgsl */ `
 ${contours ? 'override nativeGrid: bool = false;' : ''}
 @group(0) @binding(1) var<storage, read> ellipses: array<Ellipse>;
@@ -449,6 +450,15 @@ struct Footprints {
 }
 @group(0) @binding(3) var<storage, read> footprints: Footprints;
 ${visibility ? '@group(0) @binding(4) var<storage, read> draw: array<u32>;' : ''}
+${opaqueDepth ? `
+@group(0) @binding(4) var<uniform> opaqueProjection: vec4f;
+
+fn opaqueClipDepth(eyeDepth: f32) -> f32 {
+  let z = -eyeDepth * opaqueProjection.x + opaqueProjection.y;
+  let w = -eyeDepth * opaqueProjection.z + opaqueProjection.w;
+  return clamp((z + w) * .5 / w, 0.0, 1.0);
+}
+` : ''}
 
 fn footprintCoverage(style: u32, p: vec2f) -> f32 {
   let slot = style - 1u;
@@ -471,6 +481,7 @@ struct Vertex {
   ${local ? '@location(3) @interpolate(flat) rank: u32,' : ''}
   @location(4) @interpolate(flat) style: u32,
   ${contours ? '@location(5) @interpolate(flat) depth: f32,' : ''}
+  ${opaqueDepth && ray ? '@location(5) @interpolate(flat) eyeDepth: f32,' : ''}
   ${pixelArea ? '@location(6) @interpolate(flat) area: vec4f,' : ''}
   ${preview || visibility ? '@location(7) @interpolate(flat) seed: u32,' : ''}
   ${visibility ? '@location(8) @interpolate(flat) owner: u32,' : ''}
@@ -557,14 +568,19 @@ fn vertex(@builtin(vertex_index) id: u32, @builtin(instance_index) rank: u32) ->
   let vertexDepth = clamp((bitcast<f32>(reference.x) - camera.clip.x) / (camera.clip.y - camera.clip.x), 0.0, 1.0);
   let seed = hash(reference.y) ^ hash(reference.z + 0x9e3779b9u);
   ` : ''}
-  return Vertex(vec4f(position, ${preview || visibility ? 'vertexDepth' : '0.0'}, 1.0), sampleUV, vec4f(color.rgb, ${pixelArea ? 'alpha' : 'ellipse.alpha'})${ray ? ",raySlot" : local ? ",slot" : ""}${local ? ",instance" : ""},style${contours ? ',contourDepth' : ''}${pixelArea ? ',area' : ''}${preview || visibility ? ',seed' : ''}${visibility ? ',reference.y' : ''});
+  ${opaqueDepth ? 'let eyeDepth = bitcast<f32>(keys[instance].x);' : ''}
+  return Vertex(vec4f(position, ${preview || visibility ? 'vertexDepth' : opaqueDepth && !ray ? 'opaqueClipDepth(eyeDepth)' : '0.0'}, 1.0),
+    sampleUV, vec4f(color.rgb, ${pixelArea ? 'alpha' : 'ellipse.alpha'})${ray ? ",raySlot" : local ? ",slot" : ""}${local ? ",instance" : ""},style${contours ? ',contourDepth' : ''}${opaqueDepth && ray ? ',eyeDepth' : ''}${pixelArea ? ',area' : ''}${preview || visibility ? ',seed' : ''}${visibility ? ',reference.y' : ''});
 }
 
 ${contours ? 'struct Fragment { @location(0) color: vec4f, @location(1) depth: vec4f, }' : ''}
 ${preview ? 'struct PreviewFragment { @location(0) color: vec4f, @builtin(sample_mask) mask: u32, }' : ''}
+${opaqueDepth && ray ? 'struct RayFragment { @location(0) color: vec4f, @builtin(frag_depth) depth: f32, }' : ''}
 @fragment
-fn fragment(input: Vertex) -> ${contours ? 'Fragment' : preview ? 'PreviewFragment' : visibility ? '@location(0) vec2u' : '@location(0) vec4f'} {
+fn fragment(input: Vertex) -> ${contours ? 'Fragment' : preview ? 'PreviewFragment' : visibility ? '@location(0) vec2u' :
+  opaqueDepth && ray ? 'RayFragment' : '@location(0) vec4f'} {
   var power = -4.5 * dot(input.uv,input.uv);
+  ${opaqueDepth && ray ? 'var eyeDepth = input.eyeDepth;' : ''}
   ${local ? `
   let sample = ellipses[input.slot${ray ? ` & ${raySlotMask}` : ''}];
   let screenOffset = vec2f(input.position.x-camera.viewport.x,camera.viewport.y-input.position.y)-sample.center;
@@ -580,6 +596,7 @@ fn fragment(input: Vertex) -> ${contours ? 'Fragment' : preview ? 'PreviewFragme
     let p = vec3f(ellipse.rayX.w,ellipse.rayY.w,ellipse.rayZ.w);
     let depth = clamp(dot(r,p)/dot(r,r),camera.clip.x,camera.clip.y);
     ${local ? "localDepth = depth;" : ""}
+    ${opaqueDepth ? 'eyeDepth = depth;' : ''}
     let delta = p-r*depth;
     power = -.5*dot(delta,delta);
   }` : ''}
@@ -621,7 +638,7 @@ fn fragment(input: Vertex) -> ${contours ? 'Fragment' : preview ? 'PreviewFragme
   ${contours ? `
   let solid = select(0.0,alpha,input.color.a >= 1.0 && input.depth >= 0.0);
   return Fragment(color,vec4f(max(input.depth,0.0)*solid,0.0,0.0,solid));
-  ` : 'return color;'}
+  ` : opaqueDepth && ray ? 'return RayFragment(color, opaqueClipDepth(eyeDepth));' : 'return color;'}
   `}
 }
 `;
