@@ -558,6 +558,25 @@ The defaults use a five-unit extent and up to 2,048 triangles per
 chunk before simplification. Use `--size`, `--chunk-triangles`, and
 `--ratios` to set the extent, chunk size, and tiers.
 
+The packer uses local 16-bit indices by default. The browser also
+loads existing packs with 32-bit indices. Use `--index-format uint32`
+when building a pack for an older viewer.
+
+To deploy an existing mesh pack as two static files, build an archive
+from its loose manifest.
+
+```sh
+node scripts/pack-opaque-mesh-archive.mjs /tmp/ink-mesh-pack/manifest.json
+```
+
+Serve `manifest.archive.json` and the `mesh-archive-*.bin` named in it,
+then pass that manifest URL to the viewer. No mesh rebake is needed.
+The viewer fetches the requested byte ranges and batches adjacent
+chunks in the same request. The host must return `206 Partial Content`
+with `Content-Range`, and serve the archive without content encoding.
+For cross-origin hosting, expose `Content-Range` through CORS. The
+content-addressed archive can use immutable caching.
+
 ```js
 import { createOpaqueMeshChunkStream } from './webgpu.mjs';
 

@@ -1,7 +1,7 @@
 import { captureStreamingCamera, makeCamera } from '../webgl/view.mjs';
-import { inspectMeshChunkManifest, inspectMeshChunkPayload, meshVertexBytes } from '../mesh-chunks.mjs';
+import { inspectMeshChunkManifest, inspectMeshChunkPayload, meshVertexBytes, meshIndexBytes } from '../mesh-chunks.mjs';
 import { createGaussianChunkInterest } from './gaussian-interest.mjs';
-import { readPayload } from './gaussian-payload-reader.mjs';
+import { createChunkPayloadReader } from './chunk-payload-reader.mjs';
 
 const depthFormat = 'depth24plus';
 const shader = `
@@ -32,9 +32,12 @@ export async function createOpaqueMeshChunkStream(device, toolkit, manifest, {
   if (!device?.createRenderPipelineAsync || !chunks?.createSceneStream || typeof fetchFile !== 'function')
     throw new TypeError('Opaque mesh streaming needs WebGPU, the Ink toolkit and fetch');
   const base = new URL('.', url);
+  const { archive } = manifest, archiveURL = archive && new URL(archive.file,base);
+  const readPayload = createChunkPayloadReader(fetchFile,'Opaque mesh');
   const rows = manifest.chunks.map(chunk => ({ id:chunk.id, bounds:chunk.bounds, layer:'opaque',
     levels:chunk.levels.map(level => ({ id:level.file, revision:level.file, bytes:level.bytes,
-      splats:level.triangles, error:level.error, input:{level,bounds:chunk.bounds,url:new URL(level.file,base)} })) }));
+      splats:level.triangles, error:level.error, input:{level,bounds:chunk.bounds,url:new URL(level.file,base),size:level.bytes,
+        range:archive && {url:archiveURL,offset:level.offset,bytes:archive.bytes}} })) }));
   const interest = createGaussianChunkInterest(chunks.visibility.visible);
   interest.replace(rows);
 
@@ -56,11 +59,9 @@ export async function createOpaqueMeshChunkStream(device, toolkit, manifest, {
     budgetBytes,maxSplats:maxTriangles,projectedError,startsPerFrame,concurrency,guardPixels,coarseFirst,
     maxCandidates:65536,maxPortals:0,query:(_view,planes,guard)=>interest.query(planes,guard),
     async load({ input }, { signal }) {
-      const {level,bounds,url} = input;
+      const {level,bounds} = input;
       if (level.bytes > device.limits.maxBufferSize) throw new RangeError('Opaque mesh level exceeds the GPU buffer limit');
-      const response = await fetchFile(url,{signal});
-      if (!response.ok) throw new Error('Opaque mesh request failed with HTTP ' + response.status);
-      const bytes = await readPayload(response,level.bytes,signal,'Opaque mesh');
+      const bytes = await readPayload(input,signal);
       signal.throwIfAborted();
       const indexOffset = inspectMeshChunkPayload(bytes,level,bounds);
       const buffer = device.createBuffer({ label:'Resident opaque mesh chunk',size:bytes.length,
@@ -69,7 +70,8 @@ export async function createOpaqueMeshChunkStream(device, toolkit, manifest, {
         device.queue.writeBuffer(buffer,0,bytes);
         loadedBytes += bytes.length;
         uploads++;
-        return {buffer,indexOffset,bytes:bytes.length,count:level.triangles};
+        return {buffer,indexOffset,indexFormat:level.indexFormat??'uint32',indexLength:level.triangles*3*meshIndexBytes(level),
+          bytes:bytes.length,count:level.triangles};
       } catch (error) {
         buffer.destroy();
         throw error;
@@ -97,9 +99,9 @@ export async function createOpaqueMeshChunkStream(device, toolkit, manifest, {
     encoder.setPipeline(pipeline);
     encoder.setBindGroup(0,cameraBinding);
     let triangles=0;
-    for (const {value:{buffer,indexOffset,count}} of entries) {
+    for (const {value:{buffer,indexOffset,indexFormat,indexLength,count}} of entries) {
       encoder.setVertexBuffer(0,buffer,0,indexOffset);
-      encoder.setIndexBuffer(buffer,'uint32',indexOffset,count*12);
+      encoder.setIndexBuffer(buffer,indexFormat,indexOffset,indexLength);
       encoder.drawIndexed(count*3);
       triangles+=count;
     }

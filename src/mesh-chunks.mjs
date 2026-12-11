@@ -1,16 +1,23 @@
 export const meshChunkSchema = 'ink.opaque-mesh-chunks.v1';
 export const meshVertexBytes = 28;
+export const meshIndexBytes = ({indexFormat}) => indexFormat === 'uint16' ? 2 : 4;
+export const meshChunkBytes = level => level.vertices * meshVertexBytes +
+  Math.ceil(level.triangles * 3 * meshIndexBytes(level) / 4) * 4;
 const id = value => typeof value === 'string' && /^[a-zA-Z0-9_-]{1,96}$/.test(value);
 const xyz = value => Array.isArray(value) && value.length === 3 && Array.from(value).every(Number.isFinite);
 
 export function inspectMeshChunkManifest(manifest) {
-  const { schema, world, chunks } = manifest ?? {};
+  const { schema, world, chunks, archive } = manifest ?? {};
   if (schema !== meshChunkSchema || !xyz(world?.cam?.target) || !xyz(world.bg) ||
       !world.bg.every(value => value >= 0 && value <= 255) ||
       ![world.cam.yaw, world.cam.pitch, world.cam.dist, world.radius].every(Number.isFinite) ||
       world.cam.dist <= 0 || world.radius <= 0 || !Array.isArray(chunks) || !chunks.length || chunks.length > 65536)
     throw new TypeError('Invalid opaque mesh stream manifest');
-  const names = new Set(), files = new Set();
+  if (archive !== undefined && (!archive || typeof archive.file !== 'string' ||
+      !/^mesh-archive-[a-f0-9]{20}\.bin$/.test(archive.file) ||
+      !Number.isSafeInteger(archive.bytes) || archive.bytes < 1))
+    throw new TypeError('Invalid opaque mesh archive');
+  const names = new Set(), files = new Set(), ranges = [];
   for (const chunk of chunks) {
     if (!id(chunk?.id) || names.has(chunk.id) || !xyz(chunk.bounds?.min) || !xyz(chunk.bounds.max) ||
         chunk.bounds.min.some((value, axis) => value > chunk.bounds.max[axis]) ||
@@ -22,13 +29,23 @@ export function inspectMeshChunkManifest(manifest) {
       if (!level || typeof level.file !== 'string' || !/^[A-Za-z0-9_-]{1,100}\.imc$/.test(level.file) ||
           files.has(level.file) || !Number.isSafeInteger(level.vertices) || level.vertices < 3 || level.vertices > 65536 ||
           !Number.isSafeInteger(level.triangles) || level.triangles < 1 || level.triangles > 131072 ||
-          level.triangles <= previous.triangles || level.bytes !== level.vertices * meshVertexBytes + level.triangles * 12 ||
+          (level.indexFormat !== undefined && level.indexFormat !== 'uint16' && level.indexFormat !== 'uint32') ||
+          level.triangles <= previous.triangles || level.bytes !== meshChunkBytes(level) ||
           level.bytes <= previous.bytes || !Number.isFinite(level.error) || level.error < 0 || level.error > previous.error)
         throw new RangeError('Invalid opaque mesh level');
       files.add(level.file);
+      if (archive) {
+        if (!Number.isSafeInteger(level.offset) || level.offset < 0 || level.offset % 4 || level.bytes > archive.bytes - level.offset)
+          throw new RangeError('Opaque mesh level lies outside its archive');
+        ranges.push(level);
+      } else if (level.offset !== undefined) throw new TypeError('Opaque mesh level has an offset without an archive');
       previous = level;
     }
   }
+  ranges.sort((a,b) => a.offset - b.offset);
+  for (let i = 1; i < ranges.length; i++)
+    if (ranges[i].offset < ranges[i-1].offset + ranges[i-1].bytes)
+      throw new RangeError('Opaque mesh archive levels must have disjoint ranges');
   return manifest;
 }
 
@@ -45,7 +62,10 @@ export function inspectMeshChunkPayload(bytes, level, bounds) {
         throw new RangeError('Opaque mesh vertex falls outside its bounds or normal range');
     }
   }
-  for (let at = indexOffset; at < view.byteLength; at += 4)
-    if (view.getUint32(at, true) >= level.vertices) throw new RangeError('Opaque mesh index exceeds its vertex count');
+  const width = meshIndexBytes(level), indexEnd = indexOffset + level.triangles * 3 * width;
+  for (let at = indexOffset; at < indexEnd; at += width) {
+    const index = width === 2 ? view.getUint16(at,true) : view.getUint32(at,true);
+    if (index >= level.vertices) throw new RangeError('Opaque mesh index exceeds its vertex count');
+  }
   return indexOffset;
 }
