@@ -565,8 +565,11 @@ by projected error and replaces it once all finer chunks in the group
 are ready. Nearby and distant groups can use different levels in the
 same frame. The argument accepts 2, 4, or 8, or 0 for individual
 chunks. Larger groups can save draws at a distance and make each
-refinement load more geometry at once. Allow room for both levels
-in the resident byte budget to keep coverage during a transition.
+refinement load more geometry at once. While changing between
+refined levels, the stream shares unchanged child buffers across
+the old and new levels. Allow room for both levels in the budget
+to keep coverage during a transition. The budget reserves complete
+levels and the frame receipt reports actual GPU buffer bytes.
 
 The packer uses local 16-bit indices by default. The browser also
 loads existing packs with 32-bit indices. Use `--index-format uint32`

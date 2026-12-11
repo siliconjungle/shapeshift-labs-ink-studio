@@ -3,6 +3,7 @@ import { inspectMeshChunkManifest, inspectMeshChunkPayload, meshVertexBytes, mes
 import { createGaussianChunkInterest } from './gaussian-interest.mjs';
 import { createChunkPayloadReader } from './chunk-payload-reader.mjs';
 import { opaqueDepthFormat as depthFormat, validateOpaqueDepth } from './opaque-depth.mjs';
+import { createOpaqueMeshParts } from './opaque-mesh-parts.mjs';
 
 const shader = `
 struct Camera { view: mat4x4f, projection: mat4x4f }
@@ -76,7 +77,7 @@ export async function createOpaqueMeshChunkStream(device, toolkit, manifest, {
     primitive:{ topology:'triangle-list' },
     depthStencil:{ format:depthFormat, depthWriteEnabled:true, depthCompare:'less' }
   });
-  let loadedBytes = 0, uploads = 0, disposed = false, depth;
+  let loadedBytes = 0, uploads = 0, residentBytes = 0, disposed = false, depth;
   let current, currentWidth, currentHeight, currentSelection, currentObserver, draw, drawView, drawMeshes = [];
   function uploadMesh({level,bounds}, bytes) {
     const indexOffset = inspectMeshChunkPayload(bytes,level,bounds);
@@ -86,6 +87,7 @@ export async function createOpaqueMeshChunkStream(device, toolkit, manifest, {
       device.queue.writeBuffer(buffer,0,bytes);
       loadedBytes += bytes.length;
       uploads++;
+      residentBytes += bytes.length;
       return {buffer,bounds,indexOffset,indexFormat:level.indexFormat??'uint32',indexLength:level.triangles*3*meshIndexBytes(level),
         bytes:bytes.length,count:level.triangles};
     } catch (error) {
@@ -97,34 +99,24 @@ export async function createOpaqueMeshChunkStream(device, toolkit, manifest, {
     if (input.level.bytes > device.limits.maxBufferSize) throw new RangeError('Opaque mesh level exceeds the GPU buffer limit');
     return readPayload(input,signal);
   }
+  function destroyMesh(mesh) {
+    mesh.buffer.destroy();
+    residentBytes -= mesh.bytes;
+  }
+  const parts = groups.length && createOpaqueMeshParts(readMesh,uploadMesh,destroyMesh);
   const planner = chunks.createSceneStream({
     budgetBytes,maxSplats:maxTriangles,projectedError,startsPerFrame,concurrency,guardPixels,coarseFirst,
     retainDetail:groups.length>0,maxCandidates:65536,maxPortals:0,query:(_view,planes,guard)=>interest.query(planes,guard),
     async load({ input }, { signal }) {
-      const {parts} = input;
-      if (!parts) {
-        const bytes = await readMesh(input,signal);
-        signal.throwIfAborted();
-        return uploadMesh(input,bytes);
-      }
-      const controller = new AbortController(), groupSignal = AbortSignal.any([signal,controller.signal]);
-      const pending = parts.map(async part=>readMesh(part,groupSignal)), meshes = [];
-      try {
-        const payloads = await Promise.all(pending);
-        groupSignal.throwIfAborted();
-        for (let i=0; i<parts.length; i++) meshes.push(uploadMesh(parts[i],payloads[i]));
-        return {meshes,bytes:meshes.reduce((sum,mesh)=>sum+mesh.bytes,0),count:meshes.reduce((sum,mesh)=>sum+mesh.count,0)};
-      } catch (error) {
-        controller.abort();
-        await Promise.allSettled(pending);
-        for (const mesh of meshes) mesh.buffer.destroy();
-        throw error;
-      }
+      if (input.parts) return parts.load(input.parts,signal);
+      const bytes = await readMesh(input,signal);
+      signal.throwIfAborted();
+      return uploadMesh(input,bytes);
     },
     sizeOf:value=>value.bytes,splatsOf:value=>value.count,
     release(value) {
-      if (value.meshes) for (const mesh of value.meshes) mesh.buffer.destroy();
-      else value.buffer.destroy();
+      if (value.meshes) parts.release(value);
+      else destroyMesh(value);
     }
   });
   const uniforms = new Float32Array(32);
@@ -213,7 +205,7 @@ export async function createOpaqueMeshChunkStream(device, toolkit, manifest, {
     device.queue.submit([encoder.finish()]);
     return {triangles,draws,visible:current.budget.visible,admitted:current.budget.admitted,ready:current.budget.ready,
       fallback:current.budget.fallback,
-      loadedBytes,uploads,bytes:planner.stats().bytes,failures:planner.failures(),
+      loadedBytes,uploads,bytes:residentBytes,failures:planner.failures(),
       ...(opaqueDepth && {cameraSnapshot:snapshot}),
       chunks:viewCut.entries.map(({chunk,level,errorPx})=>({chunk,level,errorPx}))};
   }
