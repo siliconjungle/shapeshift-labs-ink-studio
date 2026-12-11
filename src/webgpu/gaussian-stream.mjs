@@ -88,8 +88,10 @@ export function createGaussianChunkStream(renderer, toolkit, manifest, {
             old.error === error && old.maxDistance === maxDistance && old.input.encoding === encoding && old.input.size === size) {
           levels.push(old);
         } else {
+          const pointBytes = packed ? size : gaussianChunkBytes(splats);
+          const boundsBytes = renderer.chunkBoundsBytes?.(splats,Boolean(chunk.footprints)) ?? 0;
           levels.push({ id, file, sourceRevision: revision, splats, error, maxDistance,
-            revision: JSON.stringify([revision, file, size, profile]), bytes: packed ? size : gaussianChunkBytes(splats),
+            revision: JSON.stringify([revision, file, size, profile]), bytes: pointBytes+boundsBytes,
             input: { url: new URL(file, base), order, slots: chunk.footprints ? slots : undefined, encoding, size, packed, range, inline: level.inline } });
         }
       }
@@ -165,7 +167,7 @@ export function createGaussianChunkStream(renderer, toolkit, manifest, {
     coarseFirst: (coarseFirst ?? inlinePreview) || visibilityEnabled, maxPortals: 0,
     maxCandidates: 65536,
     query: (_view, planes, guard) => interest.query(planes, guard),
-    async load({ input, splats, revision }, { signal }) {
+    async load({ input, splats, revision, bytes }, { signal }) {
       const key = cache && JSON.stringify([input.url.href, revision, splats, input.encoding]);
       let data = cache?.read('gaussianChunk', key);
       let fetchedBytes = 0, decodeTime = 0;
@@ -184,8 +186,7 @@ export function createGaussianChunkStream(renderer, toolkit, manifest, {
         cache?.write('gaussianChunk', key, data);
       }
       signal.throwIfAborted();
-      return queueUpload(input.packed ? input.size : gaussianChunkBytes(splats),
-        () => upload(input, data, splats, fetchedBytes, decodeTime), signal);
+      return queueUpload(bytes, () => upload(input, data, splats, fetchedBytes, decodeTime), signal);
     },
     sizeOf: handle => handle.bytes,
     splatsOf: handle => handle.count,

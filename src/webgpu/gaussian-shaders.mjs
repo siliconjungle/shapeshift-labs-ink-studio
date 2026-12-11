@@ -3,6 +3,7 @@ import { pixelAreaShader } from './gaussian-pixel-area.mjs';
 import { gaussianFilter } from '../webgl/gaussian-filter.mjs';
 
 export const sortTile = 256;
+export const opaqueDepthTile = 4;
 const lanes = sortTile / 2;
 const shrinkOrdinary = (ray, local, contours) => !ray && !local && !contours;
 // The atlas uses style IDs 1 through 64. Ordinary Gaussians have style zero.
@@ -117,8 +118,77 @@ fn loadPoint(index: u32) -> Point {
 }
 `;
 
-export const projectionShader = (ray = false, local = false, contours = false, adapter, art = contours, packed = false, radix = false) =>
-  camera(ray, local, contours, art) + (ray ? perspective(local) : '') + /* wgsl */ `
+const opaqueClip = /* wgsl */ `
+fn opaqueClipDepth(eyeDepth: f32) -> f32 {
+  let z = -eyeDepth * opaqueProjection.x + opaqueProjection.y;
+  let w = -eyeDepth * opaqueProjection.z + opaqueProjection.w;
+  return clamp((z + w) * .5 / w, 0.0, 1.0);
+}
+`;
+
+const opaqueCull = /* wgsl */ `
+struct Cluster { lo: vec4f, hi: vec4f }
+@group(0) @binding(5) var<storage,read> bounds: array<Cluster>;
+@group(0) @binding(6) var maximumDepth: texture_2d<f32>;
+@group(0) @binding(7) var<uniform> opaqueProjection: vec4f;
+${opaqueClip}
+var<workgroup> rejected: u32;
+
+fn hidden(group: u32) -> bool {
+  let cluster = bounds[group];
+  if (cluster.hi.w == 0.0) { return false; }
+  let perspective = camera.viewport.w == 0.0;
+  let focal = camera.viewport.z;
+  let screen = camera.viewport.xy;
+  let position = max(abs(cluster.lo.xyz),abs(cluster.hi.xyz));
+  let slack = 2e-6*(1.0+position.x+position.y+position.z+
+    abs(camera.view[3].x)+abs(camera.view[3].y)+abs(camera.view[3].z));
+  let midpoint = (cluster.lo.xyz+cluster.hi.xyz)*.5;
+  let half = (cluster.hi.xyz-cluster.lo.xyz)*.5;
+  let center = (camera.view*vec4f(midpoint,1.0)).xyz;
+  let extent = abs(camera.view[0].xyz)*half.x+abs(camera.view[1].xyz)*half.y+
+    abs(camera.view[2].xyz)*half.z+vec3f(slack);
+  let nearest = -center.z-extent.z;
+  if (!(nearest > camera.clip.x && nearest > 0.0)) { return false; }
+  let far = -center.z+extent.z;
+  var lo = center.xy-extent.xy;
+  var hi = center.xy+extent.xy;
+  if (perspective) {
+    lo /= select(vec2f(nearest),vec2f(far),lo>=vec2f(0));
+    hi /= select(vec2f(far),vec2f(nearest),hi>=vec2f(0));
+  }
+  let slope = select(vec2f(0),max(abs(lo),abs(hi)),perspective);
+  let basis = select(1.0,1.0/nearest,perspective);
+  let derivative = focal*basis;
+  // The projected quad's component radius is bounded by twice the
+  // largest projected standard deviation, times its three-sigma reach.
+  let blur = select(.3,camera.clip.z,camera.clip.z>=0.0);
+  let radius = 6.01*sqrt(cluster.lo.w * derivative*derivative * (1.0+slope*slope) + blur);
+  let pad = radius + 1.0;
+  let low = max(vec2f(0),vec2f(lo.x,-hi.y)*focal+screen-pad);
+  let high = min(2.0*screen-1.0,vec2f(hi.x,-lo.y)*focal+screen+pad);
+  if (!all(low<=high)) { return false; }
+  let start = vec2u(low)/${opaqueDepthTile}u;
+  let end = vec2u(high)/${opaqueDepthTile}u;
+  let span = end-start;
+  let mip = min(firstLeadingBit(max(1u,max(span.x,span.y))),textureNumLevels(maximumDepth)-1u);
+  let a = vec2i(start>>vec2u(mip));
+  let b = vec2i(end>>vec2u(mip));
+  // At this level there may be three overlapping tiles on one axis.
+  // Use the next level in that case so the four reads cover the whole box.
+  let step = select(0u,1u,any(b-a>vec2i(1)));
+  let firstTile = a >> vec2u(step);
+  let lastTile = b >> vec2u(step);
+  let level = i32(mip+step);
+  let farthest = max(max(textureLoad(maximumDepth,firstTile,level).x,textureLoad(maximumDepth,lastTile,level).x),
+    max(textureLoad(maximumDepth,vec2i(firstTile.x,lastTile.y),level).x,textureLoad(maximumDepth,vec2i(lastTile.x,firstTile.y),level).x));
+  return farthest + 2e-6 < opaqueClipDepth(nearest);
+}
+`;
+
+export const projectionShader = (ray = false, local = false, contours = false, adapter, art = contours, packed = false, radix = false,
+  cullOpaque = false) =>
+  camera(ray, local, contours, art) + (ray ? perspective(local) : '') + (cullOpaque ? opaqueCull : '') + /* wgsl */ `
 struct Point {
   position: vec4f,
   covariance0: vec4f,
@@ -252,7 +322,14 @@ fn project(point: Point, xyz: vec3f, depth: f32) -> Ellipse {
 }
 
 @compute @workgroup_size(${lanes})
-fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) lane: u32) {
+fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) lane: u32${cullOpaque ? ', @builtin(workgroup_id) group: vec3u' : ''}) {
+  ${cullOpaque ? `
+  if (lane == 0u) { rejected = u32(hidden(group.x)); }
+  if (workgroupUniformLoad(&rejected) != 0u) {
+    ${radix ? 'if (id.x < chunk.identity.z) { keys[sourceOffset.x + id.x] = vec4u(0u); }' : ''}
+    return;
+  }
+  ` : ''}
   if (lane == 0u) { atomicStore(&visible, 0u); }
   workgroupBarrier();
   var depth: f32;
@@ -452,12 +529,7 @@ struct Footprints {
 ${visibility ? '@group(0) @binding(4) var<storage, read> draw: array<u32>;' : ''}
 ${opaqueDepth ? `
 @group(0) @binding(4) var<uniform> opaqueProjection: vec4f;
-
-fn opaqueClipDepth(eyeDepth: f32) -> f32 {
-  let z = -eyeDepth * opaqueProjection.x + opaqueProjection.y;
-  let w = -eyeDepth * opaqueProjection.z + opaqueProjection.w;
-  return clamp((z + w) * .5 / w, 0.0, 1.0);
-}
+${opaqueClip}
 ` : ''}
 
 fn footprintCoverage(style: u32, p: vec2f) -> f32 {

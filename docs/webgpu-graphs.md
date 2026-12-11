@@ -640,6 +640,20 @@ pixel-area filtering separately. The splat profile counts projected
 splats before the per-pixel depth test, and stream visibility feedback
 uses its conservative fallback in this mode.
 
+For dense interiors, enable `opaqueDepthCull: true` when creating the
+Gaussian renderer and include `GPUTextureUsage.TEXTURE_BINDING` on the
+depth texture. Studio reduces the current depth into a max-depth pyramid
+and checks the bounds of groups of 128 ordinary affine splats before
+projecting and sorting. An opening in the opaque depth keeps groups
+that could show through it. The profile reports the surviving splats
+and `gpuMs.opaqueDepthPyramid` when GPU timestamps are available.
+
+Use `opaqueDepthCull: false` in a frame to skip the pyramid in open views.
+Ray-projected, custom-footprint, transient, and updated chunks keep their
+ordinary projection and per-pixel depth test. With culling active,
+Studio projects against fresh depth every frame so mesh edits and
+newly streamed chunks can reveal splats at a fixed camera.
+
 ## Inspect a patch while orbiting
 
 In the [Pelagic viewer](../examples/live-gaussian/index.html), click either view

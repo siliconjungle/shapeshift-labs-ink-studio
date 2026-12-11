@@ -10,7 +10,7 @@ Members and callable signatures come from the public entry point. Guide links po
 | --- | --- | --- | --- |
 | `webgpu.createGaussianChunkStream` | function | `(renderer, toolkit, manifest, { url, fetch: fetchFile = globalThis.fetch, budgetBytes, maxSplats, layers, projectedError = {}, guardPixels = 12, startsPerFrame, concurrency, uploadBytesPerFrame, decodedCacheBytes = 0, coarseFirst, visibilityRefinement = false } = {})` | [source](../../src/webgpu/gaussian-stream.mjs) |
 | `webgpu.createGaussianContourResolve` | function | `(device, { format = 'rgba8unorm' } = {})` | [source](../../src/webgpu/gaussian-contours.mjs) |
-| `webgpu.createGaussianSplatRenderer` | function | `(device, { format = 'rgba8unorm', pointAdapter, contours = pointAdapter?.contours ?? false, chunkArenaBytes = 0 } = {})` | [source](../../src/webgpu/gaussian-renderer.mjs) |
+| `webgpu.createGaussianSplatRenderer` | function | `(device, { format = 'rgba8unorm', pointAdapter, contours = pointAdapter?.contours ?? false, chunkArenaBytes = 0, opaqueDepthCull = false } = {})` | [source](../../src/webgpu/gaussian-renderer.mjs) |
 | `webgpu.createOpaqueMeshChunkStream` | function | `(device, toolkit, manifest, { url, fetch: fetchFile = globalThis.fetch, format = 'rgba8unorm', budgetBytes, maxTriangles, projectedError = {}, startsPerFrame, concurrency, guardPixels = 8, coarseFirst = true } = {})` | [source](../../src/webgpu/opaque-mesh-stream.mjs) |
 | `webgpu.createWebGPUGraph` | function | `(device, definition)` | [source](../../src/webgpu/graph.mjs) |
 | `webgpu.createWebGPUPixelProcessor` | function | `(device, program)` | [guide](../pixel-processor.md), [source](../../src/webgpu/pixel-processor.mjs) |
