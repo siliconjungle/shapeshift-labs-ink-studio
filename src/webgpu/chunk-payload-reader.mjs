@@ -1,6 +1,6 @@
 const maximumSpanBytes = 512 * 1024;
 
-export async function readPayload(response, size, signal, label = 'Gaussian chunk') {
+async function readPayload(response, size, signal, label) {
   signal.throwIfAborted();
   const reader = response.body?.getReader();
   if (!reader) throw new Error(label + ' response has no binary body');
@@ -26,7 +26,8 @@ export async function readPayload(response, size, signal, label = 'Gaussian chun
   }
 }
 
-export function createGaussianPayloadReader(fetchFile) {
+export function createChunkPayloadReader(fetchFile, kind = 'Gaussian') {
+  const label = kind + ' chunk';
   let queued = [];
 
   async function requestRange(jobs) {
@@ -49,9 +50,9 @@ export function createGaussianPayloadReader(fetchFile) {
       const response = await fetchFile(url, { signal, headers: { Range: 'bytes=' + start + '-' + end } });
       if (response.status !== 206 || response.headers.get('Content-Range') !== 'bytes ' + start + '-' + end + '/' + range.bytes) {
         await response.body?.cancel();
-        throw new Error('Gaussian archive response has an invalid HTTP range (' + response.status + ')');
+        throw new Error(kind + ' archive response has an invalid HTTP range (' + response.status + ')');
       }
-      const bytes = await readPayload(response, end - start + 1, signal);
+      const bytes = await readPayload(response, end - start + 1, signal, label);
       for (const job of jobs) {
         if (!job.signal.aborted) job.resolve(bytes.subarray(job.input.range.offset - start, job.end - start));
       }
@@ -92,7 +93,7 @@ export function createGaussianPayloadReader(fetchFile) {
       queued.push({ input, signal, resolve, reject, end: input.range.offset + input.size });
     });
     const response = await fetchFile(input.url, { signal });
-    if (!response.ok) throw new Error('Gaussian chunk request failed with HTTP ' + response.status);
-    return readPayload(response, input.size, signal);
+    if (!response.ok) throw new Error(label + ' request failed with HTTP ' + response.status);
+    return readPayload(response, input.size, signal, label);
   };
 }

@@ -8,7 +8,7 @@ import files from '../cli/asset-files.js';
 import hashes from '../cli/gaussian-pack-files.js';
 import batch from '../cli/graph-batch.js';
 import { readMeshPly } from '../cli/mesh-ply.mjs';
-import { meshChunkSchema, meshVertexBytes, inspectMeshChunkManifest } from '../src/mesh-chunks.mjs';
+import { meshChunkSchema, meshVertexBytes, meshIndexBytes, meshChunkBytes, inspectMeshChunkManifest } from '../src/mesh-chunks.mjs';
 
 const axisCount = 3;
 const plainColor = [203,188,162];
@@ -34,9 +34,10 @@ function partition(faces, centers, limit, output) {
   partition(faces.slice(mid),centers,limit,output);
 }
 
-function payload(positions, triangles, sources, normals, colors) {
+function payload(positions, triangles, sources, normals, colors, indexFormat) {
   const vertices = new Map(), indexOffset = positions.length*meshVertexBytes;
-  const result = Buffer.alloc(indexOffset + triangles.length*12);
+  const layout = { triangles:triangles.length, indexFormat, vertices:positions.length };
+  const width = meshIndexBytes(layout), result = Buffer.alloc(meshChunkBytes(layout));
   let offset = indexOffset;
   for (const face of triangles) for (const point of face) {
     if (!vertices.has(point)) {
@@ -49,12 +50,13 @@ function payload(positions, triangles, sources, normals, colors) {
       result[at+27]=255;
       vertices.set(point,vertex);
     }
-    result.writeUInt32LE(vertices.get(point),offset);
-    offset+=4;
+    if (width === 2) result.writeUInt16LE(vertices.get(point),offset);
+    else result.writeUInt32LE(vertices.get(point),offset);
+    offset+=width;
   }
   const written = vertices.size*meshVertexBytes;
   result.copyWithin(written,indexOffset);
-  return {vertices:vertices.size,bytes:result.subarray(0,written + triangles.length*12)};
+  return {vertices:vertices.size,bytes:result.subarray(0,meshChunkBytes({...layout,vertices:vertices.size}))};
 }
 
 function surfaceError(source, faces, points, triangles, mapping, geometry, V) {
@@ -91,7 +93,7 @@ function surfaceError(source, faces, points, triangles, mapping, geometry, V) {
   return error;
 }
 
-function makeLevel(part, points, normals, colors, ratio, geometry, V) {
+function makeLevel(part, points, normals, colors, ratio, geometry, V, indexFormat) {
   const local=new Map(), source=[], triangles=part.faces.map(face=>face.map(global=>{
     if (!local.has(global)) { local.set(global,source.length); source.push(global); }
     return local.get(global);
@@ -111,11 +113,11 @@ function makeLevel(part, points, normals, colors, ratio, geometry, V) {
     });
     error=surfaceError(initial,triangles,positions,result,simplified.pointMap,geometry,V);
   }
-  const {vertices,bytes}=payload(positions,result,representative,normals,colors);
+  const {vertices,bytes}=payload(positions,result,representative,normals,colors,indexFormat);
   return {triangles:result.length,vertices,error,bytes,positions};
 }
 
-export function writeMeshPack(mesh, output, { trianglesPerChunk = 2048, size = 5, ratios = [.24,.50,1] } = {}) {
+export function writeMeshPack(mesh, output, { trianglesPerChunk = 2048, size = 5, ratios = [.24,.50,1], indexFormat = 'uint16' } = {}) {
   const { positions, indices, colors, normals:authoredNormals } = mesh ?? {};
   if (!(positions instanceof Float32Array) || positions.length < 9 || positions.length % 3 ||
       !(indices instanceof Uint32Array) || !indices.length || indices.length%3 ||
@@ -123,7 +125,8 @@ export function writeMeshPack(mesh, output, { trianglesPerChunk = 2048, size = 5
       authoredNormals !== undefined && (!(authoredNormals instanceof Float32Array) || authoredNormals.length!==positions.length) ||
       !Number.isSafeInteger(trianglesPerChunk) || trianglesPerChunk<16 || trianglesPerChunk>16384 ||
       !Number.isFinite(size) || size<=0 || size>10000 || !Array.isArray(ratios) || !ratios.length ||
-      ratios.length>16 || ratios.at(-1)!==1 || ratios.some((ratio,i)=> !Number.isFinite(ratio) || ratio<.01 || ratio<=(ratios[i-1]??0)))
+      ratios.length>16 || ratios.at(-1)!==1 || ratios.some((ratio,i)=> !Number.isFinite(ratio) || ratio<.01 || ratio<=(ratios[i-1]??0)) ||
+      (indexFormat!=='uint16' && indexFormat!=='uint32'))
     throw new TypeError('Expected indexed XYZ triangles, optional RGB/normals, and increasing mesh LOD ratios ending in 1');
   const count=positions.length/3;
   const {KIT:{V,procedural:{geometry}}}=ink.load();
@@ -170,13 +173,13 @@ export function writeMeshPack(mesh, output, { trianglesPerChunk = 2048, size = 5
       const id='part-'+index, box=bounds(), levels=[];
       const part={faces:faceset.map(face=>faces[face]),shared};
       for (const ratio of ratios.slice().reverse()) {
-        const {vertices,triangles,error,bytes,positions}=makeLevel(part,points,normals,colors,ratio,geometry,V);
+        const {vertices,triangles,error,bytes,positions}=makeLevel(part,points,normals,colors,ratio,geometry,V,indexFormat);
         const finer=levels[0];
         if (finer && (finer.bytes<=bytes.length || finer.triangles<=triangles)) continue;
         positions.forEach(point=>include(box,point.map(Math.fround)));
         const file=id+'-'+hashes.shortHash(bytes)+'.imc';
         files.write(path.join(output,file),bytes);
-        levels.unshift({file,vertices,triangles,error:Math.max(error,finer?.error??0),bytes:bytes.length});
+        levels.unshift({file,vertices,triangles,error:Math.max(error,finer?.error??0),bytes:bytes.length,indexFormat});
       }
       return {id,bounds:box,levels};
     });
@@ -191,12 +194,12 @@ export function writeMeshPack(mesh, output, { trianglesPerChunk = 2048, size = 5
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   try {
     const {positionals,values}=parseArgs({allowPositionals:true,options:{
-      'chunk-triangles':{type:'string'}, size:{type:'string'}, ratios:{type:'string'} }});
+      'chunk-triangles':{type:'string'}, size:{type:'string'}, ratios:{type:'string'}, 'index-format':{type:'string'} }});
     if (positionals.length!==2)
-      throw new Error('Usage: node scripts/pack-opaque-mesh.mjs mesh.ply output [--chunk-triangles 2048] [--size 5] [--ratios .24,.5,1]');
+      throw new Error('Usage: node scripts/pack-opaque-mesh.mjs mesh.ply output [--chunk-triangles 2048] [--size 5] [--ratios .24,.5,1] [--index-format uint16|uint32]');
     const manifest=writeMeshPack(readMeshPly(readFileSync(positionals[0])),positionals[1],{
       trianglesPerChunk:Number(values['chunk-triangles']??2048),size:Number(values.size??5),
-      ratios:values.ratios?.split(',').map(Number)
+      ratios:values.ratios?.split(',').map(Number),indexFormat:values['index-format']
     });
     console.log(manifest.chunks.length+' chunks → '+path.join(positionals[1],'manifest.json'));
   } catch (error) {

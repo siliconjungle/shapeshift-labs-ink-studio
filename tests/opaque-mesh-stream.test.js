@@ -10,8 +10,10 @@ function boundaryRecords(bytes, level, stride) {
     return [record.subarray(0,12).toString('hex'),record.toString('hex')];
   });
   const edges = new Map();
-  for (let at=level.vertices*stride; at<bytes.length; at+=12) {
-    const triangle = [0,4,8].map(offset=>vertices[bytes.readUInt32LE(at+offset)]);
+  const width = level.indexFormat === 'uint16' ? 2 : 4;
+  const start = level.vertices*stride;
+  for (let at=start; at<start+level.triangles*3*width; at+=3*width) {
+    const triangle = [0,width,2*width].map(offset=>vertices[bytes.readUIntLE(at+offset,width)]);
     for (let i=0; i<3; i++) {
       const pair=[triangle[i],triangle[(i+1)%3]].sort((a,b)=>a[0].localeCompare(b[0]));
       const key=pair.map(row=>row[0]).join('/');
@@ -55,11 +57,53 @@ test('opaque PLY packs retain byte-identical mixed-level boundaries and attribut
       const bytes=load(level);
       assert.equal(inspectMeshChunkPayload(bytes,level,part.bounds),level.vertices*meshVertexBytes);
       assert.deepEqual(boundaryRecords(bytes,level,meshVertexBytes),boundary);
-      bytes.writeUInt32LE(level.vertices,level.vertices*meshVertexBytes);
+      bytes.writeUInt16LE(level.vertices,level.vertices*meshVertexBytes);
       assert.throws(()=>inspectMeshChunkPayload(bytes,level,part.bounds),/index exceeds/);
     }
   }
   const joins=[...shared.values()].filter(rows=>rows.length>1);
   assert(joins.length>0);
   for (const [a,b] of joins) assert.deepEqual(a,b);
+});
+
+test('opaque mesh archives preserve both index widths and bounded payload ranges', async t => {
+  const { writeMeshPack } = await import('../scripts/pack-opaque-mesh.mjs');
+  const { writeOpaqueMeshArchive } = await import('../scripts/pack-opaque-mesh-archive.mjs');
+  const { inspectMeshChunkManifest,inspectMeshChunkPayload,meshVertexBytes } = await import('../src/mesh-chunks.mjs');
+  const output = fs.mkdtempSync(path.join(os.tmpdir(),'ink-mesh-archive-'));
+  t.after(()=>fs.rmSync(output,{recursive:true,force:true}));
+  const fixture={positions:new Float32Array(17*9),indices:Uint32Array.from({length:17*3},(_,i)=>i)};
+  for (let i=0;i<17;i++) fixture.positions.set([3*i,0,0,3*i+1,0,0,3*i,1,0],i*9);
+  const variants=[];
+  for (const indexFormat of ['uint32','uint16']) {
+    const directory=path.join(output,indexFormat), file=path.join(directory,'manifest.json');
+    const loose=writeMeshPack(fixture,directory,{trianglesPerChunk:16,ratios:[1],indexFormat});
+    assert.equal(loose.chunks.length,2);
+    if (indexFormat==='uint32') {
+      for (const part of loose.chunks) delete part.levels[0].indexFormat;
+      fs.writeFileSync(file,JSON.stringify(loose));
+    }
+    const {manifest}=await writeOpaqueMeshArchive(file);
+    const repacked=await writeOpaqueMeshArchive(file);
+    assert.deepEqual(repacked.manifest.archive,manifest.archive);
+    const archive=fs.readFileSync(path.join(directory,manifest.archive.file));
+    assert.equal(archive.length,manifest.archive.bytes);
+    const corrupted=structuredClone(manifest);
+    corrupted.chunks[1].levels[0].offset=0;
+    assert.throws(()=>inspectMeshChunkManifest(corrupted),/disjoint/);
+    corrupted.chunks[1].levels[0].offset=archive.length;
+    assert.throws(()=>inspectMeshChunkManifest(corrupted),/outside/);
+    variants.push(manifest.chunks.map((part,i)=>{
+      const {bounds,levels:[level]}=part;
+      const payload=fs.readFileSync(path.join(directory,loose.chunks[i].levels[0].file));
+      assert.deepEqual(archive.subarray(level.offset,level.offset+level.bytes),payload);
+      const start=inspectMeshChunkPayload(payload,level,bounds), width=indexFormat==='uint16'?2:4;
+      assert.equal(start,level.vertices*meshVertexBytes);
+      const indices=Array.from({length:level.triangles*3},(_,j)=>payload.readUIntLE(start+j*width,width));
+      assert.equal(payload.length%4,0);
+      assert.equal(payload.length-start,Math.ceil(indices.length*width/4)*4);
+      return {vertices:payload.subarray(0,start),indices};
+    }));
+  }
+  assert.deepEqual(variants[0],variants[1]);
 });

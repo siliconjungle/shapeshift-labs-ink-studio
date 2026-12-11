@@ -77,11 +77,11 @@ test('a delivery archive coalesces adjacent visible levels and supports loose ed
 });
 
 test('merged byte range requests keep their remaining readers when one chunk is canceled', async () => {
-  const { createGaussianPayloadReader } = await import('../src/webgpu/gaussian-payload-reader.mjs');
+  const { createChunkPayloadReader } = await import('../src/webgpu/chunk-payload-reader.mjs');
   const url = new URL('https://example.invalid/archive.bin');
   const page = offset => ({ size: 2, range: { url, offset, bytes: 4 } });
   let issued, finish, requests = 0;
-  const request = createGaussianPayloadReader((address, { signal, headers }) => {
+  const request = createChunkPayloadReader((address, { signal, headers }) => {
     requests++;
     assert.equal(address.search, '?r=0-3');
     assert.equal(headers.Range, 'bytes=0-3');
@@ -111,7 +111,7 @@ test('merged byte range requests keep their remaining readers when one chunk is 
   await gone;
   assert.equal(issued.aborted, true);
 
-  const ignoredRange = createGaussianPayloadReader(() => new Response(new Uint8Array(4)));
+  const ignoredRange = createChunkPayloadReader(() => new Response(new Uint8Array(4)));
   await assert.rejects(ignoredRange(page(0), second.signal), /invalid HTTP range/);
 });
 

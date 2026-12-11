@@ -2,7 +2,7 @@ import { captureStreamingCamera } from '../webgl/view.mjs';
 import { decodeGaussianChunkPayload, gaussianRecordBytes, gaussianRecordFloats, inspectGaussianChunkManifest } from '../gaussian-chunks.mjs';
 import { gaussianChunkBytes } from './gaussian-renderer.mjs';
 import { createGaussianChunkInterest } from './gaussian-interest.mjs';
-import { createGaussianPayloadReader } from './gaussian-payload-reader.mjs';
+import { createChunkPayloadReader } from './chunk-payload-reader.mjs';
 
 const noObservations = new Map();
 const visibilityInterval = 8;
@@ -39,7 +39,7 @@ export function createGaussianChunkStream(renderer, toolkit, manifest, {
     throw new RangeError('Gaussian streaming needs valid decoded cache and per-frame upload byte budgets');
   if (typeof visibilityRefinement !== 'boolean') throw new TypeError('visibilityRefinement must be a boolean');
   const base = new URL('.', url);
-  const readPayload = createGaussianPayloadReader(fetchFile);
+  const readPayload = createChunkPayloadReader(fetchFile);
   const footprintAPI = kit?.splatFootprints ?? toolkit?.splatFootprints;
   const bakeCache = kit?.authoring?.bakeCache ?? toolkit?.authoring?.bakeCache;
   if (decodedCacheBytes && !bakeCache) throw new TypeError('Decoded chunk caching needs the Ink Studio bake cache');
