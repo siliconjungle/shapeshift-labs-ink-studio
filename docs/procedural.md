@@ -2814,7 +2814,9 @@ field for repeated ray queries. Use XYZ lattice point counts in `shape`
 and place `x` fastest in `values`. `spacing` accepts one uniform spacing
 or a separate spacing per axis. The field owns a copy of the distances.
 Pass it directly to `sceneGraph.renderSDF` to skip groups of empty bricks
-and intersect the trilinear surfaces of zero-crossing cells. `field.raycast({origin,
+and intersect the trilinear surfaces of zero-crossing cells. Screen tiles
+project tight surface bounds and retain complete cells for the depth range.
+`field.raycast({origin,
 direction, maxDistance})` returns the first hit's point and distance, or
 `null` for a miss. The first ray builds the cell index for the snapshot.
 The lattice supports 2–513 points per axis and up to 2 million total.

@@ -44,6 +44,22 @@ test('sampled SDF skips empty regions up to a zero on a shared brick corner', ()
   assert.equal(trace(from,right,0,7.875,true,hint),Infinity);
 });
 
+test('sampled SDF projects the surface bounds and retains complete cell depth intervals', () => {
+  const source = grid((x,y,z)=>Math.hypot(x-3,y-3,z-3)-.8,{shape:[10,13,9]});
+  const { tileRanges } = geometry.sampledSDFTrace(source);
+  const view = {ortho:true,pose:{eye:[0,0,12]},view:[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]};
+  const tiles = tileRanges(view,16,128,128);
+  assert.equal(tiles.near[8+8*tiles.cols],Infinity);
+  const at = 14+2*tiles.cols;
+  assert(tiles.near[at]<=8);
+  assert(tiles.far[at]>=10);
+  const settings = {width:64,height:48,camera:{target:[3,3,3],yaw:.5,pitch:.2,dist:8}};
+  const clipped = sceneGraph.renderSDF(source,settings);
+  const full = sceneGraph.renderSDF(source,{...settings,bounds:source.bounds});
+  assert.deepEqual(clipped.value.data,full.value.data);
+  assert.deepEqual(clipped.frame.passes.depth,full.frame.passes.depth);
+});
+
 test('signed-field rendering actually uses sampled intersections', () => {
   const source = grid((x,y,z)=>Math.hypot(x-4,y-4,z-4)-2.5,{shape:[9,9,9],spacing:.25});
   const options={width:48,height:40,camera:{target:[1,1,1],yaw:.3,dist:3}};
