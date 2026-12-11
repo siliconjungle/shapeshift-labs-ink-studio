@@ -31,6 +31,19 @@ test('sampled SDF includes tangent roots and grid boundary rays', () => {
   assert(Math.abs(plane.raycast({ origin:[4,0,0],direction:[-1,0,0] }).point[0]-2.25)<1e-9);
 });
 
+test('sampled SDF skips empty regions up to a zero on a shared brick corner', () => {
+  const source = grid((x,y,z)=>(x-64)**2+(y-8)**2+(z-8)**2,
+    {shape:[71,18,17],spacing:[.125,.25,.5]});
+  const { trace } = geometry.sampledSDFTrace(source);
+  const from = [0,2,4], right = [1,0,0], hint = { cell:-1 };
+  assert.equal(trace(from,right,0,9),8);
+  assert.equal(trace([9,2,4],[-1,0,0],0,9),1);
+  assert.equal(trace(from,right,0,7.875),Infinity);
+  assert.equal(trace([0,2.25,4],right,0,9),Infinity);
+  assert(Number.isFinite(trace(from,right,0,9,true,hint)));
+  assert.equal(trace(from,right,0,7.875,true,hint),Infinity);
+});
+
 test('signed-field rendering actually uses sampled intersections', () => {
   const source = grid((x,y,z)=>Math.hypot(x-4,y-4,z-4)-2.5,{shape:[9,9,9],spacing:.25});
   const options={width:48,height:40,camera:{target:[1,1,1],yaw:.3,dist:3}};
