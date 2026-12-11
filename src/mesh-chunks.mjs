@@ -16,7 +16,8 @@ export function inspectMeshChunkManifest(manifest) {
     throw new TypeError('Invalid opaque mesh stream manifest');
   if (archive !== undefined && (!archive || typeof archive.file !== 'string' ||
       !/^mesh-archive-[a-f0-9]{20}\.bin$/.test(archive.file) ||
-      !Number.isSafeInteger(archive.bytes) || archive.bytes < 1))
+      !Number.isSafeInteger(archive.bytes) || archive.bytes < 1 ||
+      (archive.codec !== undefined && archive.codec !== 'mesh-shuffle-gzip')))
     throw new TypeError('Invalid opaque mesh archive');
   const names = new Set(), files = new Set(), ranges = [];
   for (const chunk of [...chunks,...groups]) {
@@ -35,8 +36,12 @@ export function inspectMeshChunkManifest(manifest) {
           level.bytes <= previous.bytes || !Number.isFinite(level.error) || level.error < 0 || level.error > previous.error)
         throw new RangeError('Invalid opaque mesh level');
       files.add(level.file);
+      if (level.encodedBytes !== undefined && (archive?.codec !== 'mesh-shuffle-gzip' ||
+          !Number.isSafeInteger(level.encodedBytes) || level.encodedBytes < 18 || level.encodedBytes >= level.bytes))
+        throw new RangeError('Invalid opaque mesh encoded size');
       if (archive) {
-        if (!Number.isSafeInteger(level.offset) || level.offset < 0 || level.offset % 4 || level.bytes > archive.bytes - level.offset)
+        if (!Number.isSafeInteger(level.offset) || level.offset < 0 || (!archive.codec && level.offset % 4) ||
+            (level.encodedBytes ?? level.bytes) > archive.bytes - level.offset)
           throw new RangeError('Opaque mesh level lies outside its archive');
         ranges.push(level);
       } else if (level.offset !== undefined) throw new TypeError('Opaque mesh level has an offset without an archive');
@@ -65,9 +70,11 @@ export function inspectMeshChunkManifest(manifest) {
     }
   }
   ranges.sort((a,b) => a.offset - b.offset);
-  for (let i = 1; i < ranges.length; i++)
-    if (ranges[i].offset < ranges[i-1].offset + ranges[i-1].bytes)
+  for (let i = 1; i < ranges.length; i++) {
+    const previous = ranges[i-1];
+    if (ranges[i].offset < previous.offset + (previous.encodedBytes ?? previous.bytes))
       throw new RangeError('Opaque mesh archive levels must have disjoint ranges');
+  }
   return manifest;
 }
 

@@ -120,6 +120,7 @@ test('opaque mesh archives preserve both index widths and bounded payload ranges
   const { writeMeshPack } = await import('../scripts/pack-opaque-mesh.mjs');
   const { writeOpaqueMeshArchive } = await import('../scripts/pack-opaque-mesh-archive.mjs');
   const { inspectMeshChunkManifest,inspectMeshChunkPayload,meshVertexBytes } = await import('../src/mesh-chunks.mjs');
+  const { inflateMeshChunk } = await import('../src/mesh-chunk-codec.mjs');
   const output = fs.mkdtempSync(path.join(os.tmpdir(),'ink-mesh-archive-'));
   t.after(()=>fs.rmSync(output,{recursive:true,force:true}));
   const fixture={positions:new Float32Array(17*9),indices:Uint32Array.from({length:17*3},(_,i)=>i)};
@@ -143,6 +144,23 @@ test('opaque mesh archives preserve both index widths and bounded payload ranges
     assert.throws(()=>inspectMeshChunkManifest(corrupted),/disjoint/);
     corrupted.chunks[1].levels[0].offset=archive.length;
     assert.throws(()=>inspectMeshChunkManifest(corrupted),/outside/);
+    const compressed=(await writeOpaqueMeshArchive(file,{compress:true})).manifest;
+    const pages=fs.readFileSync(path.join(directory,compressed.archive.file));
+    assert(pages.length<archive.length);
+    for (const [i,part] of compressed.chunks.entries()) {
+      const [level]=part.levels;
+      const encoded=pages.subarray(level.offset,level.offset+(level.encodedBytes??level.bytes));
+      const decoded=level.encodedBytes===undefined ? encoded : await inflateMeshChunk(encoded,level);
+      assert.deepEqual(Buffer.from(decoded),fs.readFileSync(path.join(directory,loose.chunks[i].levels[0].file)));
+      if (level.encodedBytes!==undefined) {
+        await assert.rejects(inflateMeshChunk(encoded,{...level,bytes:level.bytes-4}),/exceeds/);
+        await assert.rejects(inflateMeshChunk(encoded,{...level,bytes:level.bytes+4}),/shorter/);
+        await assert.rejects(inflateMeshChunk(encoded.subarray(0,-1),level));
+      }
+    }
+    const invalid=structuredClone(compressed);
+    delete invalid.archive.codec;
+    assert.throws(()=>inspectMeshChunkManifest(invalid),/encoded size/);
     variants.push(manifest.chunks.map((part,i)=>{
       const {bounds,levels:[level]}=part;
       const payload=fs.readFileSync(path.join(directory,loose.chunks[i].levels[0].file));

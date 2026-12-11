@@ -1,5 +1,6 @@
 import { captureStreamingCamera, makeCamera } from '../webgl/view.mjs';
 import { inspectMeshChunkManifest, inspectMeshChunkPayload, meshVertexBytes, meshIndexBytes } from '../mesh-chunks.mjs';
+import { inflateMeshChunk } from '../mesh-chunk-codec.mjs';
 import { createGaussianChunkInterest } from './gaussian-interest.mjs';
 import { createChunkPayloadReader } from './chunk-payload-reader.mjs';
 import { opaqueDepthFormat as depthFormat, validateOpaqueDepth } from './opaque-depth.mjs';
@@ -37,7 +38,8 @@ export async function createOpaqueMeshChunkStream(device, toolkit, manifest, {
   const readPayload = createChunkPayloadReader(fetchFile,'Opaque mesh');
   const row = chunk => ({ id:chunk.id, bounds:chunk.bounds, layer:'opaque',
     levels:chunk.levels.map(level => ({ id:level.file, revision:level.file, bytes:level.bytes,
-      splats:level.triangles, error:level.error, input:{level,bounds:chunk.bounds,url:new URL(level.file,base),size:level.bytes,
+      splats:level.triangles, error:level.error, input:{level,bounds:chunk.bounds,url:new URL(level.file,base),
+        size:level.encodedBytes ?? level.bytes,
         range:archive && {url:archiveURL,offset:level.offset,bytes:archive.bytes}} })) });
   const leaves = new Map(manifest.chunks.map(chunk => [chunk.id,row(chunk)]));
   const parents = groups.map(group => {
@@ -95,9 +97,10 @@ export async function createOpaqueMeshChunkStream(device, toolkit, manifest, {
       throw error;
     }
   }
-  function readMesh(input, signal) {
+  async function readMesh(input, signal) {
     if (input.level.bytes > device.limits.maxBufferSize) throw new RangeError('Opaque mesh level exceeds the GPU buffer limit');
-    return readPayload(input,signal);
+    const bytes = await readPayload(input,signal);
+    return input.level.encodedBytes === undefined ? bytes : inflateMeshChunk(bytes,input.level,signal);
   }
   function destroyMesh(mesh) {
     mesh.buffer.destroy();
