@@ -2369,8 +2369,10 @@ function renderFrame(world, o, preparedPalettes) {
     if (deep || blendDepth || curveScene) countDeferred();
     deferred.set(sample.p,[{sort:sample.z,center:sample.z,index:-1e9,transparent:false,sample:spriteSample(sample)}]);
   }
-  for (let n = 0; n < order.length; n++) {
-    const i = order[n];
+  // Keep the hot raster loop separate from the large, once-per-frame setup so
+  // the engine can optimize it across hundreds of thousands of splats.
+  for (let n = 0; n < order.length; n++) rasterSplat(order[n], n);
+  function rasterSplat(i, orderIndex) {
     const motion = shutterRows?.clock(i) ?? sceneMotion, t = motion.scene;
     if ((!sortedSurfaces || !deferred) && spriteIndex<sprites.length) playSprites(-depth[i],false);
     const coarse = subdividedGeometry(i), representation = curveLod?.choices?.get(i);
@@ -2381,19 +2383,19 @@ function renderFrame(world, o, preparedPalettes) {
       z = coarse?.center[2] ?? Z[i];
     const fitCoverage=fittedCoverage?.[i]??1;
     const opt = i * OpticalMaterials.STRIDE, opticalActive = optical?.[opt + 3];
-    if (al <= 0 || (y < -30 && !world.gltfParts) || opticalActive && !optical[opt]) continue;
-    if (probeView?.allow && (i >= baseCount || !probeView.allow(i))) continue;
-    if (isolate && !isolate.row(i)) continue;
+    if (al <= 0 || (y < -30 && !world.gltfParts) || opticalActive && !optical[opt]) return;
+    if (probeView?.allow && (i >= baseCount || !probeView.allow(i))) return;
+    if (isolate && !isolate.row(i)) return;
     if (
       reflectionPlane &&
       (SceneOptics.planeDistance(reflectionPlane, x, y, z) <= reflectionPlane.bias ||
         (reflectionPlane.select && !reflectionPlane.select(i, x, y, z, world)))
     )
-      continue;
+      return;
     let curve, curveWorld, curveSpan, curveStrength, curveBounds, roughness, curveEmission, curveLight, curveReceives;
     if (curveCamera && CurveSplat.isRow(d, q)) {
       const sample = curveQuality?.rows.get(i) ?? rasterCurve(i, coarse);
-      if (!sample) continue;
+      if (!sample) return;
       ({ curve, carrier: curveWorld, strength: curveStrength, bounds: curveBounds } = sample);
       if (counters) counters.curveSegments++;
       const finish = curveWorld.curveMaterials;
@@ -2410,7 +2412,7 @@ function renderFrame(world, o, preparedPalettes) {
     const cx = curve ? curve.middle[0] : V[0] * x + V[4] * y + V[8] * z + V[12],
       cy = curve ? curve.middle[1] : V[1] * x + V[5] * y + V[9] * z + V[13],
       cz = curve ? curve.middle[2] : V[2] * x + V[6] * y + V[10] * z + V[14];
-    if (cz > -near) continue;
+    if (cz > -near) return;
     const kraw = Math.round(d[q + 11]),
       kind = kraw % 16,
       flags = Math.floor(kraw / 16),
@@ -2543,7 +2545,7 @@ function renderFrame(world, o, preparedPalettes) {
     let A = projectedA + gaussianVariance,
       C = projectedC + gaussianVariance,
       det = A * C - Bq * Bq;
-    if (det <= 0) continue;
+    if (det <= 0) return;
     let opacityGain = filteredGaussian?.compensated || filteredGaussian?.pixelArea ?
       GaussianFilter.opacity(projectedA,Bq,projectedC,gaussianVariance) : 1;
     let useRay = filteredGaussian?.ray;
@@ -2564,13 +2566,13 @@ function renderFrame(world, o, preparedPalettes) {
     }
     const geometryWeight = geometryDetail ? StableDetail.weight(stableDetail.geometry,
       StableDetail.geometryPixels(projectedA,Bq,projectedC,artScale)) : 1;
-    if (!geometryWeight) continue;
+    if (!geometryWeight) return;
     const frame=shaped&&SplatFootprints.posedFrame((!fitted?.rowAttributes?.has(i) && shutterRows?.pose(i)) || world,i,t,SC[i]);
     const planeFrame=shaped?.depth==='plane'&&frame;
     const projectedFrame=frame&&[a0*frame[0]+a1*frame[1]+a2*frame[2],b0*frame[0]+b1*frame[1]+b2*frame[2],a0*frame[3]+a1*frame[4]+a2*frame[5],b0*frame[3]+b1*frame[4]+b2*frame[5]];
     // Scale has already been applied in posedFrame for native particle kinds.
     const shapeMap = shaped && (projectedFrame?SplatFootprints.frameTransform(shaped,...projectedFrame):SplatFootprints.transform(shaped,A,Bq,C));
-    if(shaped&&!shapeMap)continue;
+    if(shaped&&!shapeMap)return;
     const k0 = C / det,
       k1 = -Bq / det,
       k2 = A / det;
@@ -2644,7 +2646,7 @@ function renderFrame(world, o, preparedPalettes) {
       ex = Math.min(2048,GaussianFilter.areaReach*Math.sqrt(A) + artScale*.5);
       ey = Math.min(2048,GaussianFilter.areaReach*Math.sqrt(C) + artScale*.5);
     }
-    if (!curve && (sx + ex < 0 || sx - ex > W || sy + ey < 0 || sy - ey > H)) continue;
+    if (!curve && (sx + ex < 0 || sx - ex > W || sy + ey < 0 || sy - ey > H)) return;
     const minimumAlpha = curve ? CurveSplat.minimum :
       filteredGaussian?.compensated || filteredGaussian?.pixelArea ? GaussianFilter.minimum : ContributionRules.minimum;
     let coverage = 1,
@@ -3091,7 +3093,7 @@ function renderFrame(world, o, preparedPalettes) {
             curveSpan = strandTrace.span(i, curveWorld, curve, coarse?.endIndex ?? i, direction => posedDirection(direction, frame));
           }
           const strandHit = wantStation ? strandTrace.hit(curveSpan, curveHit.station) : undefined;
-          const entry = { sort: (flags & 4 || (deep || blendDepth) && backRows?.has(i)) ? Infinity : surfaceZ, index: n, center: exact?.z ?? -cz,
+          const entry = { sort: (flags & 4 || (deep || blendDepth) && backRows?.has(i)) ? Infinity : surfaceZ, index: orderIndex, center: exact?.z ?? -cz,
             transparent: !wd && !exact && !(flags & 4) && !(blendDepth && backRows?.has(i)), opacity: a,
             pane: blendDepth && glass && bend ? renderMeta?.objectIds?.[i] || -pk - 1 : 0,
             curveGroup: curve?.group,

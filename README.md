@@ -22,6 +22,7 @@ The package includes geometry, materials, lighting, animation, character control
 - [Retained authoring](#retained-authoring)
 - [Editable 3D drawing](#editable-3d-drawing)
 - [Headless world simulation](docs/headless-worlds.md)
+- [Benchmarking CPU rendering with Inkwell Rebirth](docs/rebirth-performance.md)
 - [Playable and editable Inkwell Rebirth scenes](examples/inkwell-rebirth/README.md)
 - [Searchable effect recipes](docs/effect-recipes.md)
 - [Shared PBR materials](docs/pbr-materials.md)

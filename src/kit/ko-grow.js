@@ -670,26 +670,38 @@
         sdf = S.sdf,
         cell = gap,
         map = new Map(),
-        key = (x, y, z) => Math.floor(x / cell) + ',' + Math.floor(y / cell) + ',' + Math.floor(z / cell),
+        // Sparse numeric axes avoid constructing strings for every empty neighbor.
         pts = [],
         near = (x, y, z, r) => {
           const cx = Math.floor(x / cell),
             cy = Math.floor(y / cell),
             cz = Math.floor(z / cell),
             k = Math.ceil(r / cell);
-          for (let a = -k; a <= k; a++)
-            for (let b = -k; b <= k; b++)
+          for (let a = -k; a <= k; a++) {
+            const plane = map.get(cx + a);
+            if (!plane) continue;
+            for (let b = -k; b <= k; b++) {
+              const column = plane.get(cy + b);
+              if (!column) continue;
               for (let c = -k; c <= k; c++) {
-                const L = map.get(cx + a + ',' + (cy + b) + ',' + (cz + c));
+                const L = column.get(cz + c);
                 if (L) for (const q of L) if ((q[0] - x) ** 2 + (q[1] - y) ** 2 + (q[2] - z) ** 2 < r * r) return true;
               }
+            }
+          }
           return false;
         },
         put = p => {
           p.step = stepNow;
           pts.push(p);
-          const k = key(p[0], p[1], p[2]);
-          (map.get(k) || map.set(k, []).get(k)).push(p);
+          const x = Math.floor(p[0] / cell), y = Math.floor(p[1] / cell), z = Math.floor(p[2] / cell);
+          let plane = map.get(x);
+          if (!plane) map.set(x, plane = new Map());
+          let column = plane.get(y);
+          if (!column) plane.set(y, column = new Map());
+          const points = column.get(z);
+          if (points) points.push(p);
+          else column.set(z, [p]);
         },
         onto = p => {
           for (let k = 0; k < 5; k++) {
@@ -738,16 +750,22 @@
           cz = Math.floor(z / cell);
         let best = 1e9,
           st = o.steps || 12;
-        for (let a = -2; a <= 2; a++)
-          for (let b = -2; b <= 2; b++)
+        for (let a = -2; a <= 2; a++) {
+          const plane = map.get(cx + a);
+          if (!plane) continue;
+          for (let b = -2; b <= 2; b++) {
+            const column = plane.get(cy + b);
+            if (!column) continue;
             for (let c = -2; c <= 2; c++) {
-              const L = map.get(cx + a + ',' + (cy + b) + ',' + (cz + c));
+              const L = column.get(cz + c);
               if (L)
                 for (const q of L) {
                   const d = (q[0] - x) ** 2 + (q[1] - y) ** 2 + (q[2] - z) ** 2;
                   if (d < best) ((best = d), (st = q.step));
                 }
             }
+          }
+        }
         return st;
       };
       return { pts, has: (x, y, z, r) => near(x, y, z, r || gap), when };

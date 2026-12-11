@@ -264,6 +264,18 @@
     {
       "path": "tests/pixel-look.test.js",
       "reason": "Required package source, documentation, runnable example, asset, configuration or validation input."
+    },
+    {
+      "path": "docs/rebirth-performance.md",
+      "reason": "Required project source, documentation, build configuration or reproducible validation input."
+    },
+    {
+      "path": "scripts/benchmark-rebirth.js",
+      "reason": "Required project source, documentation, build configuration or reproducible validation input."
+    },
+    {
+      "path": "tests/growth-neighborhood.test.js",
+      "reason": "Required project source, documentation, build configuration or reproducible validation input."
     }
   ],
   "safe_to_remove": [
@@ -340,6 +352,46 @@
     {
       "path": "studio/out/turn.png",
       "reason": "Completed validation output or generated bundle; reproducible from retained source and README examples.",
+      "retired": true
+    },
+    {
+      "path": ".validation/baseline.jsonl",
+      "reason": "Completed local performance validation or conversion output. Source, benchmark instructions and tests are retained.",
+      "retired": true
+    },
+    {
+      "path": ".validation/candidate.jsonl",
+      "reason": "Completed local performance validation or conversion output. Source, benchmark instructions and tests are retained.",
+      "retired": true
+    },
+    {
+      "path": ".validation/chrome-tests.log",
+      "reason": "Completed local performance validation or conversion output. Source, benchmark instructions and tests are retained.",
+      "retired": true
+    },
+    {
+      "path": ".validation/confirm.jsonl",
+      "reason": "Completed local performance validation or conversion output. Source, benchmark instructions and tests are retained.",
+      "retired": true
+    },
+    {
+      "path": ".validation/lines.cjs",
+      "reason": "Completed local performance validation or conversion output. Source, benchmark instructions and tests are retained.",
+      "retired": true
+    },
+    {
+      "path": ".validation/profile.cjs",
+      "reason": "Completed local performance validation or conversion output. Source, benchmark instructions and tests are retained.",
+      "retired": true
+    },
+    {
+      "path": ".validation/selftest.log",
+      "reason": "Completed local performance validation or conversion output. Source, benchmark instructions and tests are retained.",
+      "retired": true
+    },
+    {
+      "path": ".validation/test.log",
+      "reason": "Completed local performance validation or conversion output. Source, benchmark instructions and tests are retained.",
       "retired": true
     }
   ]
