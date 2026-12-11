@@ -2,6 +2,7 @@
 (function (K) {
   const G = K.procedural.geometry;
   const traces = new WeakMap();
+  const boxUnitsPerCell = 32;
   const finiteXYZ = p => Array.isArray(p) && p.length === 3 && Array.from(p).every(Number.isFinite);
   const clamp = (n, low, high) => Math.max(low, Math.min(high, n));
 
@@ -145,12 +146,16 @@
     function prepare() {
       const locations = new Uint32Array(nx*ny*nz);
       const bricks = new Uint8Array(bx*by*Math.ceil(nz/4));
-      let count = 0;
+      let count = 0, magnitude = 0;
       for (let z=0,i=0;z<nz;z++) for (let y=0;y<ny;y++) for (let x=0;x<nx;x++,i++) {
         const p = base(x,y,z);
         const a = data[p], b = data[p+1], c = data[p+pitch], d = data[p+plane];
         const e = data[p+pitch+1], f = data[p+plane+1], g = data[p+plane+pitch], h = data[p+plane+pitch+1];
-        if (Math.min(a,b,c,d,e,f,g,h)>0 || Math.max(a,b,c,d,e,f,g,h)<0) continue;
+        const minimum = Math.min(a,b,c,d,e,f,g,h);
+        if (minimum>0) continue;
+        const maximum = Math.max(a,b,c,d,e,f,g,h);
+        if (maximum<0) continue;
+        magnitude = Math.max(magnitude,-minimum,maximum);
         bricks[(x>>2)+bx*((y>>2)+by*(z>>2))] = 1;
         locations[i] = ++count;
       }
@@ -163,36 +168,101 @@
         coefficients.set([a,dx,dy,dz,xy,xz,yz,data[p+plane+pitch+1]-a-dx-dy-dz-xy-xz-yz],(locations[i]-1)*8);
       }
       assignBrickSpans(bricks,bx,by,Math.ceil(nz/4));
-      return { locations, bricks, coefficients };
+      return { locations, bricks, coefficients, magnitude };
     }
 
     function locate(p,n,d) {
       return clamp(d<0 ? Math.ceil(p)-1 : Math.floor(p),0,n-1);
     }
+    // A bilinear slice takes its extrema at lattice samples. Walk inward
+    // to the first slice that can contain a zero, then check the crossings
+    // along the lattice edges between those two slices.
+    function surfaceEdge(start, stride, length, uStride, width, vStride, height, guard) {
+      const negative = data[start]<0, limit = negative ? -guard : guard;
+      for (let v=0;v<=height;v++) for (let u=0,p=start+v*vStride;u<=width;u++,p+=uStride) {
+        const value = data[p];
+        if (negative ? value>=limit : value<=limit) return 0;
+      }
+      for (let i=1;i<=length;i++) {
+        let first = Infinity;
+        for (let v=0;v<=height;v++) for (let u=0,p=start+i*stride+v*vStride;u<=width;u++,p+=uStride) {
+          const value = data[p];
+          if (negative ? value<limit : value>limit) continue;
+          const from = data[p-stride];
+          first = Math.min(first,(from-limit)/(from-value));
+        }
+        if (first<Infinity) return Math.max(0,Math.floor((i-1+first)*boxUnitsPerCell-1e-10));
+      }
+      return 0;
+    }
+
+    let surfaceBoxes;
+    function prepareSurfaceBoxes(bricks, magnitude) {
+      // Enclose values within the root solver's floating-point tolerance.
+      const guard = magnitude * 2**-39;
+      const boxes = new Uint8Array(bricks.length*6);
+      for (let z=0;z<nz;z+=4) for (let y=0;y<ny;y+=4) for (let x=0;x<nx;x+=4) {
+        const brick = (x>>2)+bx*((y>>2)+by*(z>>2));
+        if (bricks[brick]!==1) continue;
+        const w = Math.min(4,nx-x), h = Math.min(4,ny-y), d = Math.min(4,nz-z);
+        const p = base(x,y,z), at = brick*6;
+        boxes[at] = surfaceEdge(p,1,w,pitch,h,plane,d,guard);
+        boxes[at+1] = surfaceEdge(p,pitch,h,1,w,plane,d,guard);
+        boxes[at+2] = surfaceEdge(p,plane,d,1,w,pitch,h,guard);
+        boxes[at+3] = w*boxUnitsPerCell-surfaceEdge(p+w,-1,w,pitch,h,plane,d,guard);
+        boxes[at+4] = h*boxUnitsPerCell-surfaceEdge(p+h*pitch,-pitch,h,1,w,plane,d,guard);
+        boxes[at+5] = d*boxUnitsPerCell-surfaceEdge(p+d*plane,-plane,d,1,w,pitch,h,guard);
+      }
+      return boxes;
+    }
+
     function tileRanges(view,focal,width,height) {
-      const { bricks } = index ??= prepare();
+      const { bricks, magnitude } = index ??= prepare();
+      const boxes = surfaceBoxes ??= prepareSurfaceBoxes(bricks,magnitude);
       const { view: m, pose: { eye }, ortho } = view;
       const toRay = K.M.inv([m[0],m[1],m[2],m[4],m[5],m[6],m[8],m[9],m[10]]);
+      const dx = -toRay[6], dy = -toRay[7], dz = -toRay[8];
+      const cameraX = toRay.slice(0,3).map(Math.abs), cameraY = toRay.slice(3,6).map(Math.abs);
       const cols = Math.ceil(width/8), rows = Math.ceil(height/8);
       const near = new Float64Array(cols*rows).fill(Infinity), far = new Float64Array(cols*rows).fill(-Infinity);
       for (let z=0;z<nz;z+=4) for (let y=0;y<ny;y+=4) for (let x=0;x<nx;x+=4) {
-        if (bricks[(x>>2)+bx*((y>>2)+by*(z>>2))]!==1) continue;
-        const xx = Math.min(nx,x+4), yy = Math.min(ny,y+4), zz = Math.min(nz,z+4);
+        const brick = (x>>2)+bx*((y>>2)+by*(z>>2));
+        if (bricks[brick]!==1) continue;
+        const at = brick*6;
+        const x0 = x+boxes[at]/boxUnitsPerCell, y0 = y+boxes[at+1]/boxUnitsPerCell, z0 = z+boxes[at+2]/boxUnitsPerCell;
+        const x1 = x+boxes[at+3]/boxUnitsPerCell, y1 = y+boxes[at+4]/boxUnitsPerCell, z1 = z+boxes[at+5]/boxUnitsPerCell;
+        // Include complete cells at both ends of each trace interval.
+        const ax = lo[0]+Math.max(x,Math.ceil(x0)-1)*sx-eye[0];
+        const ay = lo[1]+Math.max(y,Math.ceil(y0)-1)*sy-eye[1];
+        const az = lo[2]+Math.max(z,Math.ceil(z0)-1)*sz-eye[2];
+        const ex = lo[0]+Math.min(nx,x+4,Math.floor(x1)+1)*sx-eye[0];
+        const ey = lo[1]+Math.min(ny,y+4,Math.floor(y1)+1)*sy-eye[1];
+        const ez = lo[2]+Math.min(nz,z+4,Math.floor(z1)+1)*sz-eye[2];
+        const low = dx*(dx<0?ex:ax)+dy*(dy<0?ey:ay)+dz*(dz<0?ez:az);
+        const high = dx*(dx<0?ax:ex)+dy*(dy<0?ay:ey)+dz*(dz<0?az:ez);
+        if (!ortho && low<=1e-6) return;
         let left = Infinity, right = -Infinity, top = Infinity, bottom = -Infinity;
-        let low = Infinity, high = -Infinity;
-        for (let corner=0;corner<8;corner++) {
-          const [u,v,w] = K.M.app(toRay,[lo[0]+(corner&1?xx:x)*sx-eye[0],
-            lo[1]+(corner&2?yy:y)*sy-eye[1],lo[2]+(corner&4?zz:z)*sz-eye[2]]);
-          const depth = -w;
-          if (!ortho && depth<=1e-6) return;
-          const scale = focal/(ortho?1:depth), px = width/2+u*scale, py = height/2-v*scale;
-          left = Math.min(left,px); right = Math.max(right,px); top = Math.min(top,py); bottom = Math.max(bottom,py);
-          low = Math.min(low,depth); high = Math.max(high,depth);
+        if (ortho) {
+          const [u,v] = K.M.app(toRay,[lo[0]+(x0+x1)*.5*sx-eye[0],
+            lo[1]+(y0+y1)*.5*sy-eye[1],lo[2]+(z0+z1)*.5*sz-eye[2]]);
+          const hx = (x1-x0)*.5*sx, hy = (y1-y0)*.5*sy, hz = (z1-z0)*.5*sz;
+          const hw = cameraX[0]*hx+cameraX[1]*hy+cameraX[2]*hz;
+          const hh = cameraY[0]*hx+cameraY[1]*hy+cameraY[2]*hz;
+          left = width/2+(u-hw)*focal; right = width/2+(u+hw)*focal;
+          top = height/2-(v+hh)*focal; bottom = height/2-(v-hh)*focal;
+        } else {
+          for (let corner=0;corner<8;corner++) {
+            const [u,v,w] = K.M.app(toRay,[lo[0]+(corner&1?x1:x0)*sx-eye[0],
+              lo[1]+(corner&2?y1:y0)*sy-eye[1],lo[2]+(corner&4?z1:z0)*sz-eye[2]]);
+            const depth = -w;
+            const scale = focal/depth, px = width/2+u*scale, py = height/2-v*scale;
+            left = Math.min(left,px); right = Math.max(right,px); top = Math.min(top,py); bottom = Math.max(bottom,py);
+          }
         }
-        const x0 = Math.max(0,Math.floor((left-1)/8)), x1 = Math.min(cols-1,Math.floor((right+1)/8));
-        const y0 = Math.max(0,Math.floor((top-1)/8)), y1 = Math.min(rows-1,Math.floor((bottom+1)/8));
+        const firstCol = Math.max(0,Math.floor((left-1)/8)), lastCol = Math.min(cols-1,Math.floor((right+1)/8));
+        const firstRow = Math.max(0,Math.floor((top-1)/8)), lastRow = Math.min(rows-1,Math.floor((bottom+1)/8));
         const margin = 1e-10*Math.max(1,Math.abs(low),Math.abs(high));
-        for (let j=y0;j<=y1;j++) for (let i=x0;i<=x1;i++) {
+        for (let j=firstRow;j<=lastRow;j++) for (let i=firstCol;i<=lastCol;i++) {
           const at = i+j*cols;
           near[at] = Math.min(near[at],low-margin);
           far[at] = Math.max(far[at],high+margin);
