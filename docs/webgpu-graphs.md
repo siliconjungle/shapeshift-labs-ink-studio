@@ -590,6 +590,12 @@ with `Content-Range`, and serve the archive without content encoding.
 For cross-origin hosting, expose `Content-Range` through CORS. The
 content-addressed archive can use immutable caching.
 
+Add `--compress` to write `manifest.compressed.archive.json`. Each mesh
+level can be decoded independently. The packer transposes vertex bytes for
+gzip and keeps raw levels when that saves space. The viewer uses compressed
+sizes for range requests and decoded sizes for GPU budgeting. The archive
+still needs to be served without HTTP content encoding.
+
 ```js
 import { createOpaqueMeshChunkStream } from './webgpu.mjs';
 
