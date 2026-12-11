@@ -107,3 +107,48 @@ test('opaque mesh archives preserve both index widths and bounded payload ranges
   }
   assert.deepEqual(variants[0],variants[1]);
 });
+
+test('grouped opaque levels remove inner seams and retain the outer boundary in the archive', async t => {
+  const { writeMeshPack } = await import('../scripts/pack-opaque-mesh.mjs');
+  const { writeOpaqueMeshArchive } = await import('../scripts/pack-opaque-mesh-archive.mjs');
+  const { inspectMeshChunkManifest, inspectMeshChunkPayload, meshVertexBytes } = await import('../src/mesh-chunks.mjs');
+  const output = fs.mkdtempSync(path.join(os.tmpdir(),'ink-mesh-groups-'));
+  t.after(()=>fs.rmSync(output,{recursive:true,force:true}));
+  const width=29, height=13, positions=[], indices=[];
+  for(let y=0;y<height;y++) for(let x=0;x<width;x++){
+    const i=y*width+x;
+    positions.push(x,y,.08*Math.cos(x*.8)*Math.sin(y*.4));
+    if(x&&y) indices.push(i-width-1,i-width,i,i-width-1,i,i-1);
+  }
+  const manifest=writeMeshPack({positions:Float32Array.from(positions),indices:Uint32Array.from(indices)},
+    output,{trianglesPerChunk:48,groupChunks:4});
+  assert(manifest.groups.length>1);
+  const leaves=new Map(manifest.chunks.map(chunk=>[chunk.id,chunk]));
+  const read=(part,level)=>boundaryRecords(fs.readFileSync(path.join(output,level.file)),level,meshVertexBytes);
+  const seam=new Map();
+  for(const group of manifest.groups){
+    const members=group.children.map(id=>leaves.get(id));
+    const outer=new Map();
+    for(const leaf of members) for(const [edge,vertices] of read(leaf,leaf.levels.at(-1))){
+      if(outer.has(edge)) {
+        assert.deepEqual(outer.get(edge),vertices);
+        outer.delete(edge);
+      }
+      else outer.set(edge,vertices);
+    }
+    for(const level of group.levels) assert.deepEqual(read(group,level),outer);
+    for(const [edge,vertices] of outer) {
+      if(seam.has(edge)) assert.deepEqual(seam.get(edge),vertices);
+      else seam.set(edge,vertices);
+    }
+    assert(group.levels.at(-1).triangles<members.reduce((sum,leaf)=>sum+leaf.levels[0].triangles,0));
+  }
+  const {manifest:archive}=await writeOpaqueMeshArchive(path.join(output,'manifest.json'));
+  const bytes=fs.readFileSync(path.join(output,archive.archive.file));
+  assert.equal(archive.groups[0].levels[0].offset,0);
+  for(const {bounds,levels} of archive.groups) for(const level of levels)
+    assert.equal(inspectMeshChunkPayload(bytes.subarray(level.offset,level.offset+level.bytes),level,bounds),level.vertices*meshVertexBytes);
+  const corrupted=structuredClone(archive);
+  corrupted.groups[1].children[0]=corrupted.groups[0].children[0];
+  assert.throws(()=>inspectMeshChunkManifest(corrupted),/distinct leaf chunks/);
+});

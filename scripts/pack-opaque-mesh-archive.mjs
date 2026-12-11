@@ -17,7 +17,10 @@ export async function writeOpaqueMeshArchive(input) {
     const manifest = inspectMeshChunkManifest(stream.read(source));
     if (manifest.archive) throw new TypeError('Choose a loose opaque mesh manifest to archive');
     // The mesh packer partitions spatially. Keep that locality within each LOD.
-    const entries = manifest.chunks.flatMap(({bounds,levels}) => levels.map((level,tier) => ({bounds,level,tier})));
+    const entries = [
+      ...(manifest.groups ?? []).flatMap(({bounds,levels}) => levels.map((level,tier) => ({bounds,level,tier:tier-2}))),
+      ...manifest.chunks.flatMap(({bounds,levels}) => levels.map((level,tier) => ({bounds,level,tier})))
+    ];
     entries.sort((a,b) => a.tier - b.tier);
     const hash = createHash('sha256');
     let bytes = 0;

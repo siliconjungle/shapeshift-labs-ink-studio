@@ -334,7 +334,7 @@ Members and callable signatures come from the public entry point. Guide links po
 | --- | --- | --- | --- |
 | `KIT.procedural.chunks` | namespace |  | [guide](../../README.md#retained-authoring) |
 | `KIT.procedural.chunks.create` | function | `(options = {})` | [guide](../../README.md#retained-authoring), [source](../../src/kit/p26-procedural-chunks.js) |
-| `KIT.procedural.chunks.createSceneStream` | function | `({ budgetBytes, maxSplats, startsPerFrame = 2, concurrency = 2, maxPortals = 1, maxCandidates = 4096, query, load, release, sizeOf, splatsOf, projectedError, layers = {}, guardPixels = 0, coarseFirst = false } = {})` | [guide](../../README.md#retained-authoring), [source](../../src/kit/p27-scene-stream.js) |
+| `KIT.procedural.chunks.createSceneStream` | function | `({ budgetBytes, maxSplats, startsPerFrame = 2, concurrency = 2, maxPortals = 1, maxCandidates = 4096, query, load, release, sizeOf, splatsOf, projectedError, layers = {}, guardPixels = 0, coarseFirst = false, retainDetail = false } = {})` | [guide](../../README.md#retained-authoring), [source](../../src/kit/p27-scene-stream.js) |
 | `KIT.procedural.chunks.createScheduler` | function | `({ budgetBytes, concurrency = 2, describe, load, release, sizeOf, startsPerFrame, canStart } = {})` | [guide](../../README.md#retained-authoring), [source](../../src/kit/p26-streaming-chunks.js) |
 | `KIT.procedural.chunks.grid` | function | `({ size = 16, dimensions = 3, origin = Array(dimensions === 2 ? 2 : 3).fill(0) } = {})` | [guide](../../README.md#retained-authoring), [source](../../src/kit/p26-streaming-chunks.js) |
 | `KIT.procedural.chunks.visibility` | namespace |  | [guide](../../README.md#retained-authoring) |

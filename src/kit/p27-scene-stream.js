@@ -7,7 +7,8 @@
 
   chunks.createSceneStream = function createSceneStream({
     budgetBytes, maxSplats, startsPerFrame = 2, concurrency = 2, maxPortals = 1, maxCandidates = 4096,
-    query, load, release, sizeOf, splatsOf, projectedError, layers = {}, guardPixels = 0, coarseFirst = false
+    query, load, release, sizeOf, splatsOf, projectedError, layers = {}, guardPixels = 0,
+    coarseFirst = false, retainDetail = false
   } = {}) {
     if (!integer(budgetBytes) || budgetBytes < 1 || !integer(maxSplats) || maxSplats < 1 ||
         !integer(maxPortals) || maxPortals < 0 || maxPortals > 16 || !integer(maxCandidates) || maxCandidates < 1 || !integer(guardPixels) || guardPixels < 0 || guardPixels > 4096)
@@ -16,6 +17,7 @@
         [sizeOf, splatsOf, release].some(fn => fn !== undefined && typeof fn !== 'function'))
       throw new TypeError('Scene streaming needs chunk query and load callbacks');
     if (typeof coarseFirst !== 'boolean') throw new TypeError('coarseFirst must be a boolean');
+    if (typeof retainDetail !== 'boolean') throw new TypeError('retainDetail must be a boolean');
     const { targetPx = 2, hysteresis = .2 } = projectedError ?? {};
     if (projectedError != null && (typeof projectedError !== 'object' || Array.isArray(projectedError) ||
         !Number.isFinite(targetPx) || targetPx <= 0 || !Number.isFinite(hysteresis) || hysteresis < 0 || hysteresis >= 1))
@@ -235,7 +237,8 @@
 
       // Keep a resident coarse level until its upgrade is available if the
       // extra residency fits. It replaces the planned draw while loading.
-      let fallbackBytes = 0;
+      let fallbackBytes = 0, fallbackSplats = 0;
+      const fallbackLayers = retainDetail ? new Map() : null;
       const requests = new Map();
       const refinements = [];
       if (!coarseFirst) {
@@ -250,7 +253,22 @@
           const lower = candidate.levels.slice(0, index).reverse().find(row => row.bytes <= remaining && resident(row));
           const first = candidate.levels[0];
           if (lower) entry.fallback = lower;
-          else if (coarseFirst && index > 0 && first.bytes <= remaining &&
+          else if (retainDetail) {
+            const layer = candidate.layer, used = fallbackLayers.get(layer) ?? 0;
+            const higher = candidate.levels.slice(index + 1).find(row => {
+              const delta = (row.splats - level.splats) * candidate.views.length;
+              return row.bytes <= remaining && row.splats <= candidate.drawLimit && resident(row) &&
+                splats + fallbackSplats + delta <= maxSplats &&
+                layerSplats.get(layer) + used + delta <= (layerLimits.get(layer)?.maxSplats ?? Infinity);
+            });
+            if (higher) {
+              const extra = (higher.splats - level.splats) * candidate.views.length;
+              fallbackSplats += extra;
+              fallbackLayers.set(layer, used + extra);
+              entry.fallback = higher;
+            }
+          }
+          if (!entry.fallback && coarseFirst && index > 0 && first.bytes <= remaining &&
               !candidate.levels.some(resident) && !loading(level)) {
             entry.fallback = after = first;
           }
