@@ -235,6 +235,47 @@ Custom footprints, point adapters, ray projection, selective transparency,
 compensated filtering, contours, and frames beyond the tile workspace budget
 use their existing raster paths.
 
+### Filter a dense moving wash
+
+`createGaussianWashRenderer(device, options)` composites many faint,
+same-color marks as one WebGPU effect. Each frame, give it projected
+`Float32Array` XY pairs in top-left render-target pixel coordinates, with
+pixel centers at half-integers. All marks share one screen-aligned
+Gaussian footprint, one already-shaded pigment in the target's color space,
+and a single normalized depth. The renderer stamps the fractional
+centers into a grid, applies two one-dimensional optical-depth filters,
+and blends one premultiplied layer. The cubic stamp and the four-term
+optical-depth series approximate the continuous compositing result.
+
+```js
+import { createGaussianWashRenderer } from './webgpu.mjs';
+
+const wash = await createGaussianWashRenderer(device, {
+  width, height, capacity: 8192,
+  sigma: [11, 8.6], opacity: 0.095, color: [0.39, 0.56, 0.74],
+  format: 'rgba8unorm', depthFormat: 'depth24plus'
+});
+
+wash.update(projectedCenters, 0.5);
+wash.prepare(encoder);
+// Begin a full-target render pass that loads scene color and reads opaque depth.
+wash.draw(pass);
+```
+
+Use a new instance when the dimensions or the footprint change. Each axis
+accepts a standard deviation of 4 to 20 pixels. The filter radius grows
+with capacity and opacity to keep even overlapping marks' omitted tails
+faint. Opacity is capped at 0.15 per mark. With `depthFormat`, attach the
+scene's depth buffer read-only in the draw pass. Place the wash between
+transparent draws that lie wholly behind or in front where they overlap.
+If an effect needs two depths, give each layer its own instance. Call
+`update` once before encoding and submitting each frame, pass an empty
+array when there are no marks, and call `dispose()` when finished.
+
+The grid has a fixed cost even with few marks. Profile dense washes at
+the intended art resolution and footprint size. Direct drawing is
+typically faster for sparse effects and narrow marks.
+
 ### Preview Gaussian clouds during navigation
 
 Set `gaussianPreview: 'stochastic'` on the frame or in `world.look` and pass
