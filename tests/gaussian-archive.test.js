@@ -114,3 +114,41 @@ test('merged byte range requests keep their remaining readers when one chunk is 
   const ignoredRange = createGaussianPayloadReader(() => new Response(new Uint8Array(4)));
   await assert.rejects(ignoredRange(page(0), second.signal), /invalid HTTP range/);
 });
+
+test('inline archive previews can publish the first visible chunks without a range fetch', async t => {
+  const { writeGaussianPack } = await import('../scripts/pack-gaussian-chunks.mjs');
+  const { writeGaussianArchive } = await import('../scripts/pack-gaussian-archive.mjs');
+  const { inspectGaussianChunkManifest, createGaussianChunkStream } = await import('../webgpu.mjs');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'ink-gaussian-preview-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const world = fixture();
+  await writeGaussianPack(world, directory, { cellSize:.5, voxelSizes:[0] });
+  const { manifest } = await writeGaussianArchive(path.join(directory,'manifest.json'), {bootstrapBytes:192});
+  assert.equal(manifest.chunks.filter(chunk=>chunk.levels[0].inline!==undefined).length,3);
+  const invalid = structuredClone(manifest);
+  invalid.chunks[0].levels[0].inline = 'bad';
+  assert.throws(()=>inspectGaussianChunkManifest(invalid),/Invalid inline/);
+  let requested=0;
+  const seen=[];
+  const renderer={
+    maxSplats:16,
+    uploadChunk(data,{order}) {
+      seen[order]=data;
+      return { order,count:data.length/16,bytes:data.byteLength+16,cpuMs:0,dispose(){} };
+    },
+    renderChunks(_target,_world,handles) { return {total:handles.length}; }
+  };
+  const stream=createGaussianChunkStream(renderer,Ink.load().KIT,manifest,{
+    url:'https://example.invalid/manifest.archive.json',budgetBytes:1024,maxSplats:16,startsPerFrame:3,concurrency:3,
+    fetch(){requested++;throw new Error('An inline chunk reached fetch');}
+  });
+  t.after(()=>stream.dispose());
+  const frame={width:160,height:100};
+  stream.render(frame);
+  await stream.ready();
+  const report=stream.render(frame);
+  assert.equal(report.total,3);
+  assert.equal(report.stream.payloadBytes,0);
+  assert.equal(requested,0);
+  assert.deepEqual(seen.flatMap(rows=>[...rows]),[...world.data]);
+});

@@ -1,9 +1,9 @@
 const maximumSpanBytes = 512 * 1024;
 
-async function readPayload(response, size, signal) {
+export async function readPayload(response, size, signal, label = 'Gaussian chunk') {
   signal.throwIfAborted();
   const reader = response.body?.getReader();
-  if (!reader) throw new Error('Gaussian chunk response has no binary body');
+  if (!reader) throw new Error(label + ' response has no binary body');
   const cancel = () => reader.cancel().catch(() => {});
   signal.addEventListener('abort', cancel, { once: true });
   let offset = 0;
@@ -12,12 +12,12 @@ async function readPayload(response, size, signal) {
     for (;;) {
       const { value, done } = await reader.read();
       if (done) break;
-      if (offset + value.byteLength > data.length) throw new RangeError('Gaussian chunk exceeds its byte reservation');
+      if (offset + value.byteLength > data.length) throw new RangeError(label + ' exceeds its byte reservation');
       data.set(value, offset);
       offset += value.byteLength;
     }
     signal.throwIfAborted();
-    if (offset !== data.length) throw new RangeError('Gaussian chunk response ended before the reserved byte count');
+    if (offset !== data.length) throw new RangeError(label + ' response ended before the reserved byte count');
     return data;
   } finally {
     signal.removeEventListener('abort', cancel);

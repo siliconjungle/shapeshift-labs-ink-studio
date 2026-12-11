@@ -7,6 +7,12 @@ import { createGaussianPayloadReader } from './gaussian-payload-reader.mjs';
 const noObservations = new Map();
 const visibilityInterval = 8;
 
+function inlinePayload(base64) {
+  const decoded = atob(base64), bytes = new Uint8Array(decoded.length);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = decoded.charCodeAt(i);
+  return bytes;
+}
+
 function nearbyCamera(a, b) {
   if (!a || a.ortho !== b.ortho || a.pixelHeight !== b.pixelHeight || a.aspect !== b.aspect ||
       a.near !== b.near || a.far !== b.far ||
@@ -20,7 +26,7 @@ function nearbyCamera(a, b) {
 export function createGaussianChunkStream(renderer, toolkit, manifest, {
   url, fetch: fetchFile = globalThis.fetch, budgetBytes, maxSplats, layers,
   projectedError = {}, guardPixels = 12, startsPerFrame, concurrency, uploadBytesPerFrame, decodedCacheBytes = 0,
-  coarseFirst = false, visibilityRefinement = false
+  coarseFirst, visibilityRefinement = false
 } = {}) {
   const kit = toolkit?.KIT ?? toolkit;
   const createSceneStream = kit?.procedural?.chunks?.createSceneStream ?? toolkit?.procedural?.chunks?.createSceneStream;
@@ -42,6 +48,8 @@ export function createGaussianChunkStream(renderer, toolkit, manifest, {
   let uploadScheduled = false;
   const visibility = kit?.procedural?.chunks?.visibility ?? toolkit?.procedural?.chunks?.visibility;
   const interest = createGaussianChunkInterest(visibility?.visible);
+  const inlinePreview = Array.isArray(manifest?.chunks) &&
+    manifest.chunks.some(chunk => Array.isArray(chunk?.levels) && chunk.levels[0]?.inline !== undefined);
   let cameraWorld, atlas, atlasKey, definitions = new Map(), nextOrder = 0, disposed = false;
   let uploads = { bytes: 0, cpuMs: 0, chunks: 0 }, loads = 0, evictions = 0;
   let payloadBytes = 0, decodeCpuMs = 0;
@@ -76,13 +84,13 @@ export function createGaussianChunkStream(renderer, toolkit, manifest, {
         const oldRange = old?.input.range;
         const sameRange = oldRange?.url.href === range?.url.href && oldRange?.offset === range?.offset &&
           oldRange?.bytes === range?.bytes;
-        if (old && sameRange && old.id === id && old.file === file && old.sourceRevision === revision && old.splats === splats &&
+        if (old && sameRange && old.input.inline === level.inline && old.id === id && old.file === file && old.sourceRevision === revision && old.splats === splats &&
             old.error === error && old.maxDistance === maxDistance && old.input.encoding === encoding && old.input.size === size) {
           levels.push(old);
         } else {
           levels.push({ id, file, sourceRevision: revision, splats, error, maxDistance,
             revision: JSON.stringify([revision, file, size, profile]), bytes: packed ? size : gaussianChunkBytes(splats),
-            input: { url: new URL(file, base), order, slots: chunk.footprints ? slots : undefined, encoding, size, packed, range } });
+            input: { url: new URL(file, base), order, slots: chunk.footprints ? slots : undefined, encoding, size, packed, range, inline: level.inline } });
         }
       }
       currentDefinitions.set(chunk.id, { order, profile, mask, levels });
@@ -154,7 +162,7 @@ export function createGaussianChunkStream(renderer, toolkit, manifest, {
 
   const planner = createSceneStream({
     budgetBytes, maxSplats, projectedError, layers, guardPixels, startsPerFrame, concurrency,
-    coarseFirst: coarseFirst || visibilityEnabled, maxPortals: 0,
+    coarseFirst: (coarseFirst ?? inlinePreview) || visibilityEnabled, maxPortals: 0,
     maxCandidates: 65536,
     query: (_view, planes, guard) => interest.query(planes, guard),
     async load({ input, splats, revision }, { signal }) {
@@ -162,12 +170,12 @@ export function createGaussianChunkStream(renderer, toolkit, manifest, {
       let data = cache?.read('gaussianChunk', key);
       let fetchedBytes = 0, decodeTime = 0;
       if (!data) {
-        const payload = await readPayload(input, signal);
+        const payload = input.inline === undefined ? await readPayload(input, signal) : inlinePayload(input.inline);
         signal.throwIfAborted();
         const decodeStart = performance.now();
         data = input.packed ? payload : decodeGaussianChunkPayload(payload, splats, input.encoding);
         decodeTime = performance.now() - decodeStart;
-        fetchedBytes = payload.byteLength;
+        fetchedBytes = input.inline === undefined ? payload.byteLength : 0;
         if (input.slots) for (let i = 0; i < data.length; i += gaussianRecordFloats) {
           const slot = data[i + 11];
           if (slot !== 0 && (!input.slots[slot - 1] || !Number.isFinite(data[i + 12]) || data[i + 12] <= 0))

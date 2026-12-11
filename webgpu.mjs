@@ -5,3 +5,5 @@ export { decodeGaussianSplat, decodeGaussianPly, decodeGaussianSpz, gaussianSpla
 export { createGaussianChunkStream } from './src/webgpu/gaussian-stream.mjs';
 export { packGaussianChunks, inspectGaussianChunkManifest } from './src/gaussian-chunks.mjs';
 export { createWebGPUPixelProcessor } from './src/webgpu/pixel-processor.mjs';
+export { createOpaqueMeshChunkStream } from './src/webgpu/opaque-mesh-stream.mjs';
+export { inspectMeshChunkManifest } from './src/mesh-chunks.mjs';

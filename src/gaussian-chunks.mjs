@@ -5,6 +5,7 @@ import { boundaryGroups } from './gaussian-lod-boundaries.mjs';
 export const gaussianChunkSchema = 'ink.gaussian-chunks.v1';
 export const gaussianRecordFloats = 16;
 export const gaussianRecordBytes = gaussianRecordFloats * Float32Array.BYTES_PER_ELEMENT;
+export const gaussianBootstrapLimit = 256 * 1024;
 
 const finite = Number.isFinite;
 const xyz = value => Array.isArray(value) && value.length === 3 && value.every(finite);
@@ -250,6 +251,7 @@ export function inspectGaussianChunkManifest(manifest) {
       !Number.isSafeInteger(archive.bytes) || archive.bytes < 1))
     throw new TypeError('Invalid Gaussian archive file or size');
   const ids = new Set(), files = new Set(), offsets = [];
+  let inlineBytes = 0;
   for (const chunk of chunks) {
     if (!validId(chunk?.id) || ids.has(chunk.id) || !validId(chunk.layer) ||
         (chunk.subjects !== undefined && (!Array.isArray(chunk.subjects) ||
@@ -272,6 +274,15 @@ export function inspectGaussianChunkManifest(manifest) {
         throw new TypeError('Invalid Gaussian chunk level, file, count, or projected error');
       levels.add(level.id);
       files.add(level.file);
+      if (level.inline !== undefined) {
+        const size = level.payloadBytes ?? level.splats * gaussianRecordBytes;
+        const padding = (3 - size % 3) % 3;
+        inlineBytes += size;
+        if (levels.size !== 1 || inlineBytes > gaussianBootstrapLimit || typeof level.inline !== 'string' ||
+            level.inline.length !== Math.ceil(size / 3) * 4 || !/^[A-Za-z0-9+/]*={0,2}$/.test(level.inline) ||
+            level.inline.indexOf('=') !== (padding ? level.inline.length - padding : -1))
+          throw new RangeError('Invalid inline Gaussian preview payload');
+      }
       if (level.offset !== undefined) {
         const size = level.payloadBytes ?? level.splats * gaussianRecordBytes;
         if (!archive || !Number.isSafeInteger(level.offset) || level.offset < 0 || size > archive.bytes - level.offset)
