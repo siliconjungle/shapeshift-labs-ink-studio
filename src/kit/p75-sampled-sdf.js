@@ -72,6 +72,33 @@
     return lo < -margin && hi > margin || hi < -margin && lo > margin;
   }
 
+  function assignBrickSpans(bricks, width, height, depth) {
+    const levels = [{ occupancy:bricks, width, height, depth }];
+    // A byte stores aligned region widths up to 128 cells.
+    while (levels.length<6 && (width>1 || height>1 || depth>1)) {
+      const child = levels.at(-1);
+      width = (width+1)>>1;
+      height = (height+1)>>1;
+      depth = (depth+1)>>1;
+      const occupancy = new Uint8Array(width*height*depth);
+      for (let z=0,i=0;z<child.depth;z++) for (let y=0;y<child.height;y++) for (let x=0;x<child.width;x++,i++) {
+        if (child.occupancy[i]) occupancy[(x>>1)+width*((y>>1)+height*(z>>1))] = 1;
+      }
+      levels.push({occupancy,width,height,depth});
+    }
+    // Store the largest empty ancestor at each brick. The ray loop reads
+    // one byte to choose between a surface cell and an empty region.
+    for (let level=levels.length-1;level>=0;level--) {
+      const current = levels[level], parent = levels[level+1], span = 4<<level;
+      const { occupancy, width, height, depth } = current;
+      for (let z=0,i=0;z<depth;z++) for (let y=0;y<height;y++) for (let x=0;x<width;x++,i++) {
+        if (occupancy[i]) continue;
+        const above = parent && parent.occupancy[(x>>1)+parent.width*((y>>1)+parent.height*(z>>1))];
+        occupancy[i] = above>1 ? above : span;
+      }
+    }
+  }
+
   function sampledSDF({ origin, spacing, shape, values } = {}) {
     const step = typeof spacing === 'number' ? [spacing, spacing, spacing] : spacing;
     if (!finiteXYZ(origin) || !finiteXYZ(step) || step.some(n=>n<1e-6) || !finiteXYZ(shape) ||
@@ -135,6 +162,7 @@
         const xy = data[p+pitch+1]-a-dx-dy, xz = data[p+plane+1]-a-dx-dz, yz = data[p+plane+pitch]-a-dy-dz;
         coefficients.set([a,dx,dy,dz,xy,xz,yz,data[p+plane+pitch+1]-a-dx-dy-dz-xy-xz-yz],(locations[i]-1)*8);
       }
+      assignBrickSpans(bricks,bx,by,Math.ceil(nz/4));
       return { locations, bricks, coefficients };
     }
 
@@ -148,7 +176,7 @@
       const cols = Math.ceil(width/8), rows = Math.ceil(height/8);
       const near = new Float64Array(cols*rows).fill(Infinity), far = new Float64Array(cols*rows).fill(-Infinity);
       for (let z=0;z<nz;z+=4) for (let y=0;y<ny;y+=4) for (let x=0;x<nx;x+=4) {
-        if (!bricks[(x>>2)+bx*((y>>2)+by*(z>>2))]) continue;
+        if (bricks[(x>>2)+bx*((y>>2)+by*(z>>2))]!==1) continue;
         const xx = Math.min(nx,x+4), yy = Math.min(ny,y+4), zz = Math.min(nz,z+4);
         let left = Infinity, right = -Infinity, top = Infinity, bottom = -Infinity;
         let low = Infinity, high = -Infinity;
@@ -209,10 +237,10 @@
       let t = start;
       let x = locate(ox+dx*t,nx,dx), y = locate(oy+dy*t,ny,dy), z = locate(oz+dz*t,nz,dz);
       while (x>=0 && x<nx && y>=0 && y<ny && z>=0 && z<nz) {
-        const skip = !bricks[(x>>2)+bx*((y>>2)+by*(z>>2))];
-        const xx = Math.min(nx,skip ? (x&~3)+4*px : x+px);
-        const yy = Math.min(ny,skip ? (y&~3)+4*py : y+py);
-        const zz = Math.min(nz,skip ? (z&~3)+4*pz : z+pz);
+        const span = bricks[(x>>2)+bx*((y>>2)+by*(z>>2))], skip = span!==1;
+        const xx = Math.min(nx,skip ? (x & -span)+span*px : x+px);
+        const yy = Math.min(ny,skip ? (y & -span)+span*py : y+py);
+        const zz = Math.min(nz,skip ? (z & -span)+span*pz : z+pz);
         const tx = dx ? Number.isFinite(rx) ? (xx-ox)*rx : (xx-ox)/dx : Infinity;
         const ty = dy ? Number.isFinite(ry) ? (yy-oy)*ry : (yy-oy)/dy : Infinity;
         const tz = dz ? Number.isFinite(rz) ? (zz-oz)*rz : (zz-oz)/dz : Infinity;
