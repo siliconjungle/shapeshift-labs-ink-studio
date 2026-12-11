@@ -4,6 +4,56 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 
+test('grouped mesh loads share resident and pending payloads through cancellation', async () => {
+  const { createOpaqueMeshParts } = await import('../src/webgpu/opaque-mesh-parts.mjs');
+  const reads=new Map(), destroyed=[], uploads=[];
+  const pool=createOpaqueMeshParts((part,signal)=>new Promise((resolve,reject)=>{
+    reads.set(part,{resolve,reject,signal});
+    signal.addEventListener('abort',()=>reject(signal.reason),{once:true});
+  }), (part,bytes)=>{
+    const mesh={part,bytes,count:1};
+    uploads.push(mesh);
+    return mesh;
+  }, mesh=>destroyed.push(mesh));
+  const first={name:'first'}, shared={name:'shared'}, last={name:'last'}, failed={name:'failed'};
+  const warming=new AbortController(), stable=new AbortController();
+  const initial=pool.load([first,shared],warming.signal);
+  const aborted=assert.rejects(initial,{name:'AbortError'});
+  const replacing=pool.load([shared,last],stable.signal);
+  await Promise.resolve();
+  assert.equal(reads.size,3);
+  warming.abort();
+  await aborted;
+  assert(reads.get(first).signal.aborted);
+  assert(!reads.get(shared).signal.aborted);
+  assert.equal(uploads.length,0);
+  reads.get(shared).resolve(40);
+  await Promise.resolve();
+  assert.equal(uploads.length,0);
+  reads.get(last).resolve(20);
+  const base=await replacing;
+  assert.equal(base.bytes,60);
+
+  const pending=pool.load([shared,failed],stable.signal);
+  const rejected=assert.rejects(pending,/bad payload/);
+  await Promise.resolve();
+  const failedRead=reads.get(failed);
+  failedRead.reject(new Error('bad payload'));
+  await rejected;
+  assert.equal(destroyed.length,0);
+  const retry=pool.load([shared,failed],stable.signal);
+  await Promise.resolve();
+  assert.notEqual(reads.get(failed),failedRead);
+  reads.get(failed).resolve(60);
+  const next=await retry;
+  assert.equal(next.meshes[0],base.meshes[0]);
+  assert.equal(uploads.length,3);
+  pool.release(base);
+  assert.deepEqual(destroyed.map(mesh=>mesh.part),[last]);
+  pool.release(next);
+  assert.deepEqual(destroyed.map(mesh=>mesh.part),[last,shared,failed]);
+});
+
 function boundaryRecords(bytes, level, stride) {
   const vertices = Array.from({length:level.vertices}, (_,i)=>{
     const record = bytes.subarray(i*stride,(i+1)*stride);
