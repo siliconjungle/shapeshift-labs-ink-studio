@@ -28,6 +28,50 @@ Put one or more lit [bounded density fields](scene-optics.md#bounded-density-and
 
 Capture the sculpt’s field before baking to use its geometry as an occluder, as shown above. The shared `shadow` query checks the segment from each fog sample toward the light and stops at the emitter. Set `castsShadow: false` on an individual lamp to let that light pass through blockers. Place emitters in open space or use a ghost for the glowing mesh.
 
+## Let bounded smoke cast shadows
+
+Set `mediumShadow` on a spotlight to make a bounded density field absorb
+that light. The same attenuation applies to scattering within the fog and
+to surfaces reached by a spotlight with `surfaceIntensity`. Opaque blockers
+continue to clip its contribution.
+
+```js
+const smoke = K.atmosphere.field({ field: densityField, density: 1.4 });
+const spot = {
+  at: t => [-2, 2 + .3 * Math.sin(t), 1],
+  direction: [1, -.2, 0],
+  outerAngle: 28,
+  radius: 8,
+  intensity: 6,
+  surfaceIntensity: 9,
+  mediumShadow: { field: smoke.field, density: smoke.density }
+};
+
+const atmosphere = [smoke];
+const volumeLighting = { ambient: .2, spots: [spot] };
+```
+
+The headless renderer samples the descriptor's field in the spotlight's
+frustum and shares the resulting map across receivers in the frame. The
+field should return nonnegative density in world coordinates. Its sampling
+function receives scene time. Supply the density multiplier used by the
+visible fog, or a separately authored field for the shadow.
+
+`resolution` controls the angular grid subdivisions per axis (default 40,
+range 4–96). `samples` controls the density samples per light ray (default 64,
+range 8–128). `harmonics` controls the number of retained cosine terms (default
+8, range 1–12 and less than the sample count). Each light ray fits the basis
+over its own interval through the medium. The map integrates those terms
+to obtain optical depth and converts it to transmittance. Preview sharp
+density transitions and small moving features at the intended art resolution.
+A higher angular resolution can help smoky edges. Increasing the number
+of harmonics can resolve more detail along each light ray.
+
+`castsShadow: false` disables both opaque and medium shadowing for the
+spot. For fog scattering, `volumeLocalShadows: false` disables both for
+local lights. The map affects direct light. Camera-ray extinction and
+ambient light are computed separately.
+
 ## Project a light cookie
 
 A spotlight can use the same stencil in fog and on nearby surfaces. Add
