@@ -405,6 +405,26 @@ Repacking the same directory keeps IDs tied to spatial cells, reuses
 unchanged files and revisions, and publishes the new manifest after its
 payloads are available.
 
+To deploy an existing pack as two static files, build a byte-range archive.
+
+```sh
+node scripts/pack-gaussian-archive.mjs packs/scan/manifest.json
+```
+
+Serve the resulting `manifest.archive.json` and the `archive-*.bin` named
+in it. Pass the archive manifest to the same renderer and scheduler. The
+archive preserves the encoded bytes of every level and places nearby cells
+in the same tier near one another. The browser combines adjacent levels
+requested together and gives each byte range its own cache URL.
+
+The static host must return `206 Partial Content` with `Content-Range`
+and serve the archive without content encoding. For cross-origin hosting,
+expose `Content-Range` through CORS. Cache the content-addressed archive
+as immutable and allow the manifest to revalidate. Stream editing can
+reuse archived levels and publish changed levels as loose files. Rerun
+the archive command to consolidate those changes for deployment.
+[Virtual Mesh static streaming](https://github.com/ericflo/webgpu-virtual-mesh/blob/563e2b04bdfeeb52ebbcc7da6d061f2a433a4167/ARCHITECTURE.md)
+
 After creating a WebGPU renderer and loading Ink's browser toolkit:
 
 ```js
