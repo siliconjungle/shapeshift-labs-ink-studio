@@ -112,3 +112,58 @@ test('CLI scene preparation holds registered pigment and batch validation distin
   assert.equal(validation.passed, 1);
   assert(validation.assets[1].clean);
 });
+
+function panel(width, height, include = () => true) {
+  const vertices = [], faces = [], id = (x, y) => x + '/' + y;
+  for (let y = 0; y <= height; y++) for (let x = 0; x <= width; x++)
+    vertices.push({ id: id(x, y), position: [x, y, 0] });
+  for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) if (include(x, y)) {
+    const face = 'cell/' + id(x, y);
+    faces.push({ id: face, material: 'paper', corners: [id(x,y), id(x+1,y), id(x+1,y+1), id(x,y+1)]
+      .map((vertex, i) => ({ id: face + '/' + i, vertex, uv: [0,0] })) });
+  }
+  return { id: 'panel', vertices, faces };
+}
+
+test('oversized panels keep connected patches and validate the same as an independent inspection', () => {
+  const input = T.create(panel(8, 8)), spec = { atlas: [21,21], texelsPerUnit: 4 };
+  const plan = UV.prepare(input, { ...spec, maxTiles: 4 });
+  assert(plan.report.canCommit);
+  assert.deepEqual(plan.report.charts.map(row => row.faces.length), [16,16,16,16]);
+  assert.equal(plan.layout.tiles.length, 4);
+  assert.equal(plan.report.proposedSeams.length, 16);
+  assert(plan.report.proposedSeams.every(row => row.reason === 'split-to-fit'));
+  const independent = UV.validate(plan.document, spec, { layout: plan.layout });
+  assert(independent.clean);
+  assert.deepEqual(plan.report.after.faces, independent.faces);
+  assert.deepEqual(UV.prepare(input, { ...spec, maxTiles: 4 }), plan);
+  const limited = UV.prepare(input, { ...spec, maxChecks: 1 });
+  assert.equal(limited.document, input);
+  assert(limited.report.failures.some(row => row.code === 'comparison-budget'));
+});
+
+test('a cut across a fork keeps the two disconnected arms in different charts', () => {
+  const input = T.create(panel(8, 3, (x, y) => x === 0 || y !== 1));
+  const plan = UV.prepare(input, { atlas: [25,25], texelsPerUnit: 4 });
+  assert(plan.report.canCommit);
+  const charts = plan.report.charts.map(row => row.faces);
+  assert.equal(charts.length, 3);
+  assert(!charts.some(ids => ids.includes('cell/7/0') && ids.includes('cell/7/2')));
+  assert.deepEqual(T.uv.inspect(plan.document).islands.map(row => row.faces).sort(), charts.sort());
+});
+
+test('individual faces can still fill narrow lanes beside protected paint', () => {
+  const source = panel(4, 1);
+  const corners = [[7,0],[8,0],[8,15],[7,15]].map(([u,v],i) => {
+    const vertex = 'label/' + i;
+    source.vertices.push({ id: vertex, position: [u/4, v/4, 1] });
+    return { id: 'label/c/' + i, vertex, uv: [u/15,v/15], uvPinned: true };
+  });
+  source.faces.push({ id: 'label', material: 'paper', corners });
+  const input = T.create(source);
+  const plan = UV.prepare(input, { atlas: [16,16], texelsPerUnit: 4, gutter: 1, maxTiles: 1 });
+  assert(plan.report.canCommit);
+  assert.equal(plan.report.charts.length, 5);
+  assert.deepEqual(find(plan.document, 'label'), find(input, 'label'));
+  assert(plan.report.after.clean);
+});

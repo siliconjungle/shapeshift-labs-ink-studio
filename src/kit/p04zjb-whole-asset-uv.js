@@ -35,7 +35,11 @@
     const corners = index(layout.corners), faces = index(doc.faces), meta = index(layout.faces), edges = index(layout.edges);
     const vertices = index(doc.vertices), positions = new Map();
     for (const c of corners.values()) positions.set(c.id, vertices.get(c.vertex).position);
-    const triangles = T.triangulate(doc).triangleSources.map(({ face, corners: ids }) =>
+    // A triangulated input already has the exact face-corner order we need.
+    const sources = layout.faces.every(face => face.corners.length === 3)
+      ? layout.faces.map(({ id, corners }) => ({ face: id, corners }))
+      : T.triangulate(doc).triangleSources;
+    const triangles = sources.map(({ face, corners: ids }) =>
       ({ face, corners: ids, positions: ids.map(id => positions.get(id)),
         material: faces.get(face).material, island: meta.get(face).island }));
     need(triangles.length <= 24000, 'triangle budget exceeded');
@@ -156,9 +160,13 @@
         neighbors.get(b).push(a);
       }
     }
-    const free = new Set(g.doc.faces.map(row => row.id).filter(id => !held.refused.has(id)));
-    const groups = [];
-    for (const seed of [...free].sort(cmp)) {
+    const free = g.doc.faces.map(row => row.id).filter(id => !held.refused.has(id));
+    return { proposed, split, groups: components(free, neighbors), neighbors };
+  }
+
+  function components(ids, neighbors) {
+    const free = new Set(ids), groups = [];
+    for (const seed of ids.sort(cmp)) {
       if (!free.delete(seed)) continue;
       const faces = [seed];
       for (let i = 0; i < faces.length; i++) for (const next of neighbors.get(faces[i])) {
@@ -166,7 +174,30 @@
       }
       groups.push(faces.sort(cmp));
     }
-    return { proposed, split, groups };
+    return groups;
+  }
+
+  // Bisect a rejected chart along its widest spread of face centers. Flood
+  // each half separately so a cut across a U shape cannot join distant arms.
+  // Even coincident centers halve the work at every level.
+  function splitChart(g, faces, neighbors) {
+    const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+    const centers = faces.map(id => {
+      const { corners } = g.faces.get(id), point = [0, 0, 0];
+      for (const corner of corners) {
+        const position = g.positions.get(corner.id);
+        for (let k = 0; k < 3; k++) point[k] += position[k] / corners.length;
+      }
+      for (let k = 0; k < 3; k++) {
+        lo[k] = Math.min(lo[k], point[k]);
+        hi[k] = Math.max(hi[k], point[k]);
+      }
+      return { id, point };
+    });
+    const extent = hi.map((n, i) => n - lo[i]), axis = extent.indexOf(Math.max(...extent));
+    centers.sort((a, b) => a.point[axis] - b.point[axis] || cmp(a.id, b.id));
+    const ids = centers.map(row => row.id), mid = ids.length >> 1;
+    return components(ids.slice(0, mid), neighbors).concat(components(ids.slice(mid), neighbors));
   }
 
   function planar(g, faces, normals) {
@@ -195,24 +226,22 @@
     const source = new Map(all.map(id => [id, g.corners.get(g.corners.get(id).weld).uv.map((n, k) => n * (size[k] - 1))]));
     function candidate(points, method) {
       if (!points) return;
-      let world = 0, area = 0;
+      let world = 0, area = 0, winding, low = Infinity, high = 0;
       for (const row of rows) {
         const metric = MeshUV.metrics(row.positions, row.corners.map(id => points.get(id)));
         if (metric.state !== 'ok' || metric.stretch > spec.maxStretch + 1e-10) return;
+        if (winding !== undefined && winding !== metric.mirrored) return;
+        winding = metric.mirrored;
+        low = Math.min(low, metric.density);
+        high = Math.max(high, metric.density);
         world += metric.worldArea;
         area += metric.uvArea;
       }
       const scale = spec.texelsPerUnit / Math.sqrt(area / world);
       const box = bounds(points.values()), dims = box.slice(2).map((n, k) => Math.max(1, Math.ceil((n - box[k]) * scale - 1e-10)) + spec.gutter * 2);
       if (dims.some((n, k) => n > spec.atlas[k] - 1)) return;
-      let winding = 0;
-      for (const row of rows) {
-        const coords = row.corners.map(id => points.get(id)), sign = Math.sign(MeshUV.area2(...coords));
-        if (winding && winding !== sign) return;
-        winding = sign;
-        const metric = MeshUV.metrics(row.positions, coords);
-        if (Math.abs(metric.density * scale / spec.texelsPerUnit - 1) > spec.densityTolerance + 1e-10) return;
-      }
+      if (Math.max(Math.abs(low * scale / spec.texelsPerUnit - 1),
+        Math.abs(high * scale / spec.texelsPerUnit - 1)) > spec.densityTolerance + 1e-10) return;
       let crossing = false;
       const scan = MeshUV.scanOverlaps(rows, row => row.corners.map(id => points.get(id)), work.overlap, () => { crossing = true; });
       work.overlap -= scan.checks;
@@ -268,14 +297,18 @@
     const held = protection(g, raw.protect, options), normals = contour(g), work = { overlap: spec.maxChecks, remaining: 16000000 };
     const sizes = id => sizeFor(options, spec, id);
     const before = measure(g, spec, id => g.corners.get(id).uv, sizes, held.refused, work);
-    const { proposed, split, groups } = graph(g, held, spec, normals);
+    return arrange({ spec, g, revision, held, normals, work, sizes, before, options }, true);
+  }
+
+  function arrange(context, subdivide) {
+    const { spec, g, revision, held, normals, work, sizes, before, options } = context;
+    const { proposed, split, groups, neighbors } = graph(g, held, spec, normals);
     const charts = [], failures = [];
     const byMaterial = new Map(), byFace = new Map();
     function problem(code, evidence = {}) {
       if (failures.length < 128) failures.push({ code, ...evidence });
     }
     if (!before.complete) problem('comparison-budget');
-    if (held.held.size > 1024) problem('chart-budget');
     function add(row) {
       charts.push(row);
       if (!byMaterial.has(row.material)) byMaterial.set(row.material, []);
@@ -286,22 +319,24 @@
       id: island.id, material: island.material, faces: island.faces, method: 'held', reasons: [...held.held.get(island.id)],
       box: island.bounds.map((n, i) => n * (sizes(island.material)[i % 2] - 1))
     });
-    for (const faces of groups) {
-      if (!before.complete || work.exhausted || charts.length > 1024) break;
-      const size = sizes(g.faces.get(faces[0]).material), planned = chart(g, faces, spec, size, normals, work);
-      if (planned) add(planned);
-      else if (faces.length === 1) problem('unpackable-chart', { faces, atlas: spec.atlas });
-      else for (const id of faces) {
-        if (work.exhausted) break;
-        const patch = chart(g, [id], spec, size, normals, work);
-        if (patch) add(patch);
-        else problem('unpackable-chart', { faces: [id], atlas: spec.atlas });
-      }
-      if (charts.length > 1024) {
-        problem('chart-budget');
-        break;
-      }
+    let grouped = false;
+    function fit(faces, size, child = false) {
+      if (work.exhausted || charts.length > 1024) return;
+      const planned = chart(g, faces, spec, size, normals, work);
+      if (work.exhausted) return;
+      if (planned) {
+        if (child && faces.length > 1) grouped = true;
+        add(planned);
+      } else if (faces.length === 1) problem('unpackable-chart', { faces, atlas: spec.atlas });
+      else if (subdivide && faces.length > 2) {
+        for (const part of splitChart(g, faces, neighbors)) fit(part, size, true);
+      } else for (const id of faces) fit([id], size);
     }
+    if (before.complete && charts.length <= 1024) for (const faces of groups) {
+      fit(faces, sizes(g.faces.get(faces[0]).material));
+      if (work.exhausted || charts.length > 1024) break;
+    }
+    if (charts.length > 1024) problem('chart-budget');
     if (work.exhausted) problem('comparison-budget');
     for (const row of g.layout.edges) if (row.kind === 'continuous' && !split.has(row.id)) {
       const [a, b] = row.sides.map(side => side.face);
@@ -380,6 +415,10 @@
       if (failures.length) break;
     }
 
+    // Large rectangles can strand space beside protected paint. Give the
+    // individual faces one attempt with the remaining comparison/packing budget.
+    if (grouped && failures.some(row => row.code === 'tile-budget')) return arrange(context, false);
+
     let after = null, asset = null, layout = null;
     if (!failures.length) {
       const changes = g.doc.faces.flatMap(face => {
@@ -401,8 +440,16 @@
           { id: row.id, uvSeam: true });
       }
       const document = T.edit(g.doc, { faces: changes, edges });
-      const verified = model(document, g.set), dimensions = new Map(tiles.map(row => [row.material, row.size]));
-      after = measure(verified, spec, id => verified.corners.get(id).uv, id => dimensions.get(id), held.refused, work);
+      // Only material and UV data changed. Reuse the geometric triangulation,
+      // reading the actual committed corner values for the final validation.
+      const dimensions = new Map(tiles.map(row => [row.material, row.size]));
+      const coords = new Map(), materials = new Map();
+      for (const face of document.faces) {
+        materials.set(face.id, face.material);
+        for (const corner of face.corners) coords.set(corner.id, MaterialUV.uv(corner, g.set));
+      }
+      const triangles = g.triangles.map(row => ({ ...row, material: materials.get(row.face), island: byFace.get(row.face) }));
+      after = measure({ triangles }, spec, id => coords.get(id), id => dimensions.get(id), held.refused, work);
       if (!after.complete) problem('comparison-budget');
       if (after.overlapCount) problem('unresolved-overlap', { faces: after.overlappingFaces });
       const failedMovable = after.failedFaces.filter(id => !held.refused.has(id));

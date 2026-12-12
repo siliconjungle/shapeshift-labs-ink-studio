@@ -54,9 +54,12 @@ relative references resolve from the same directory.
 
 The planner scales an existing movable chart when its shape passes
 the density, stretch, winding and internal overlap checks. Otherwise
-it tries a planar fit. A chart that still fails can split along
-existing face edges. A single face can use the intrinsic flatten
-solver. Geometry and stable corner IDs stay in place through the edits.
+it tries a planar fit. If both fail, the planner bisects the chart along
+the axis where face centers are most spread out. It fits each connected
+piece independently and splits only pieces that still fail. A single
+face can use the intrinsic flatten solver. If the pieces exceed the page
+limit, the planner retries the affected groups as individual faces within
+the remaining work budget. Geometry and stable corner IDs stay in place.
 Separate pages and destination gutters resolve cross-chart collisions.
 
 A chart can exceed a page or remain distorted at the requested
