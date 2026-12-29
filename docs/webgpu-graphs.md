@@ -701,6 +701,16 @@ ordinary projection and per-pixel depth test. With culling active,
 Studio projects against fresh depth every frame so mesh edits and
 newly streamed chunks can reveal splats at a fixed camera.
 
+With `opaqueDepthCull: true`, opt into `spatialDepthGroups: true` at
+renderer creation to assign nearby splats to the same visibility groups.
+This builds a Morton index during static upload and tests groups of 64
+instead of 128. Allow four extra GPU bytes per eligible row, one 32-byte
+bounds record per group, and temporary host workspace. Original row
+IDs still determine depth ties. Updates discard the index along with the
+bounds. Compare the same camera path with and without spatial grouping
+before choosing it for an asset. Already coherent rows may perform better
+in their original order.
+
 ## Inspect a patch while orbiting
 
 In the [Pelagic viewer](../examples/live-gaussian/index.html), click either view

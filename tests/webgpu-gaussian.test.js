@@ -95,6 +95,10 @@ test('WebGPU keeps a multi-tile Gaussian order deterministic after offscreen cul
   assert.deepEqual(occlusion.forced.pixel,occlusion.blocked.pixel);
   assert.equal(occlusion.edited.report.visible,256);
   assert(occlusion.edited.pixel[2]>230);
+  assert.equal(occlusion.groups.report.visible,256);
+  assert.equal(occlusion.unculled.report.visible,512);
+  assert.deepEqual(occlusion.groups.pixel,occlusion.unculled.pixel);
+  assert.equal(occlusion.moved.report.visible,384);
   assert.deepEqual(feedback.covered.map(([owner]) => owner), [0xffffffff]);
   assert(feedback.covered[0][1] > 0);
   assert.deepEqual(feedback.revealed.map(([owner]) => owner), [0]);
@@ -757,7 +761,20 @@ async function checkOpaqueDepth(device, renderer, color, size, captureCamera, ma
   }
   culling.updateChunk(changed,rows);
   const edited = await sample(wall,handles,frame,culling);
-  const occlusion = {blocked,ordinary,revealed,forced,edited};
+  const spatial = await createGaussianSplatRenderer(device,{opaqueDepthCull:true,spatialDepthGroups:true});
+  const mixed = rows.slice();
+  for(let i=0;i<256;i+=2){
+    mixed[i*16+2]=-1;
+    mixed[i*16+7]=0x00ff00;
+  }
+  const raw = spatial.uploadChunk(mixed);
+  const encoded = spatial.uploadPackedChunk(encodePackedGaussianChunk(mixed),{count:256,order:1});
+  const groups = await sample(wall,[raw,encoded],frame,spatial);
+  const unculled = await sample(wall,[raw,encoded],{...frame,opaqueDepthCull:false},spatial);
+  spatial.updateChunk(raw,rows);
+  const moved = await sample(wall,[raw,encoded],frame,spatial);
+  spatial.dispose();
+  const occlusion = {blocked,ordinary,revealed,forced,edited,groups,unculled,moved};
   culling.dispose();
   buffer.destroy();
   opaqueDepth.destroy();
