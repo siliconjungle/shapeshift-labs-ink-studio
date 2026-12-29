@@ -144,3 +144,91 @@ test('the CLI imports a cube and renders the cube and the native LUT identically
     fs.rmSync(temp, { recursive: true, force: true });
   }
 });
+
+test('all six tetrahedra, ties, cell boundaries, and domain policies match the reference formulas exactly', () => {
+  const lerpRef = (a, b, t) => a * (1 - t) + b * t;
+  function sampleRef(lut, rgb) {
+    const { size, data, interpolation = 'tetrahedral', domainMin = [0, 0, 0], domainMax = [1, 1, 1], domainPolicy = 'clamp' } = lut;
+    const sr = 3, sg = size * sr, sb = size * sg, corner = sr + sg + sb, extent = size - 1;
+    const map = (v, i) => {
+      const lo = domainMin[i], hi = domainMax[i];
+      if (domainPolicy !== 'extrapolate') {
+        if (v <= lo) return 0;
+        if (v >= hi) return extent;
+      }
+      return ((v - lo) / (hi - lo)) * extent;
+    };
+    const x = map(rgb[0], 0), y = map(rgb[1], 1), z = map(rgb[2], 2);
+    const cell = v => Math.max(0, Math.min(extent - 1, Math.floor(v)));
+    const r = cell(x), g = cell(y), b = cell(z);
+    const start = r * sr + g * sg + b * sb;
+    let fx = x - r, fy = y - g, fz = z - b;
+    const out = [0, 0, 0];
+    if (interpolation === 'trilinear') {
+      for (let c = 0; c < 3; c++) {
+        const at = start + c;
+        const lo = lerpRef(lerpRef(data[at], data[at + sr], fx), lerpRef(data[at + sg], data[at + sr + sg], fx), fy);
+        const hi = lerpRef(lerpRef(data[at + sb], data[at + sb + sr], fx), lerpRef(data[at + sb + sg], data[at + corner], fx), fy);
+        out[c] = lerpRef(lo, hi, fz);
+      }
+    } else {
+      let first = sr, second = sg;
+      if (fx < fy) { [fx, fy] = [fy, fx]; [first, second] = [second, first]; }
+      if (fy < fz) { [fy, fz] = [fz, fy]; second = sb; }
+      if (fx < fy) { [fx, fy] = [fy, fx]; [first, second] = [second, first]; }
+      for (let c = 0; c < 3; c++) {
+        const at = start + c;
+        out[c] = (1 - fx) * data[at] + (fx - fy) * data[at + first] +
+          (fy - fz) * data[at + first + second] + fz * data[at + corner];
+      }
+    }
+    return out;
+  }
+
+  const nonAffine = (r, g, b) => [
+    r * 0.65 + g * 0.2 + b * 0.1 + 0.18 * r * g * b,
+    g * 0.7 + b * 0.25 + r * 0.05 - 0.12 * r * b,
+    b * 0.75 + r * 0.15 + g * 0.1 + 0.09 * g * g
+  ];
+  const points = [
+    // All 6 strict simplex orderings
+    [0.11, 0.23, 0.46], [0.11, 0.46, 0.23], [0.23, 0.11, 0.46],
+    [0.23, 0.46, 0.11], [0.46, 0.11, 0.23], [0.46, 0.23, 0.11],
+    // Ties and diagonals
+    [0.5, 0.5, 0.5], [0.5, 0.5, 0.2], [0.2, 0.5, 0.5], [0.5, 0.2, 0.5],
+    // Cube corners and cell seams
+    [0, 0, 0], [1, 1, 1], [1, 0, 0], [0, 1, 0], [0, 0, 1], [0.25, 0.75, 0.5],
+    // Clamped / extrapolated inputs
+    [-0.25, 0.3, 1.4], [1.2, -0.1, 0.8]
+  ];
+
+  for (const interpolation of ['tetrahedral', 'trilinear']) {
+    for (const domainPolicy of ['clamp', 'extrapolate']) {
+      for (const [domainMin, domainMax] of [
+        [[0, 0, 0], [1, 1, 1]],
+        [[-0.2, 0.1, -1], [1.2, 0.9, 2]]
+      ]) {
+        const lut = ColorLUT.normalize({ ...table(5, nonAffine), interpolation, domainPolicy, domainMin, domainMax });
+        const sample = ColorLUT.prepare(lut).sample;
+        for (const pt of points) {
+          const expected = sampleRef(lut, pt);
+          const actual = sample(pt);
+          assert.deepEqual(actual, expected, `${interpolation}/${domainPolicy} mismatch at ${pt}`);
+        }
+      }
+    }
+  }
+
+  // Error policy tolerance boundary & channel-order validation
+  const strict = ColorLUT.prepare({ ...table(3, nonAffine), domainPolicy: 'error' });
+  assert.doesNotThrow(() => strict.sample([0 - 8 * Number.EPSILON, 0.5, 1 + 8 * Number.EPSILON]));
+  assert.throws(() => strict.sample([-0.01, NaN, 0.5]), /channel 0/);
+  assert.throws(() => strict.sample([0.5, 1.01, 0.5]), /channel 1/);
+  assert.throws(() => strict.sample([0.5, 0.5, -0.01]), /channel 2/);
+  assert.throws(() => strict.sample(null), /finite RGB/);
+
+  // Extreme span keeps exact division semantics without overflowing to NaN/Inf
+  const wide = ColorLUT.normalize({ ...table(2, nonAffine), domainMin: [0, 0, 0], domainMax: [1e300, 1e300, 1e300] });
+  const wideSample = ColorLUT.prepare(wide).sample;
+  assert.deepEqual(wideSample([0.5e300, 0.2e300, 0.8e300]), sampleRef(wide, [0.5e300, 0.2e300, 0.8e300]));
+});
