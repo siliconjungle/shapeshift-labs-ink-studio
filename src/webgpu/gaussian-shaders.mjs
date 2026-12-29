@@ -3,6 +3,7 @@ import { pixelAreaShader } from './gaussian-pixel-area.mjs';
 import { gaussianFilter } from '../webgl/gaussian-filter.mjs';
 
 export const sortTile = 256;
+export const spatialGroupSize = 64;
 export const opaqueDepthTile = 4;
 const lanes = sortTile / 2;
 const shrinkOrdinary = (ray, local, contours) => !ray && !local && !contours;
@@ -187,7 +188,7 @@ fn hidden(group: u32) -> bool {
 `;
 
 export const projectionShader = (ray = false, local = false, contours = false, adapter, art = contours, packed = false, radix = false,
-  cullOpaque = false) =>
+  cullOpaque = false, spatial = false) =>
   camera(ray, local, contours, art) + (ray ? perspective(local) : '') + (cullOpaque ? opaqueCull : '') + /* wgsl */ `
 struct Point {
   position: vec4f,
@@ -203,6 +204,7 @@ ${packed ? packedPointReader : `struct Chunk {
 @group(0) @binding(1) var<storage, read> chunk: Chunk;
 @group(0) @binding(2) var<storage, read_write> ellipses: array<Ellipse>;
 @group(0) @binding(3) var<storage, read_write> keys: array<vec4u>;
+${spatial ? '@group(0) @binding(8) var<storage, read> sourceRows: array<u32>;' : ''}
 ${radix ? '@group(1) @binding(0) var<uniform> sourceOffset: vec4u;' : ''}
 @group(0) @binding(4) var<storage, read_write> draw: array<atomic<u32>, 4>;
 var<workgroup> visible: atomic<u32>;
@@ -321,12 +323,15 @@ fn project(point: Point, xyz: vec3f, depth: f32) -> Ellipse {
     reach * sqrt(minor) * vec2f(-axis.y, axis.x), rgb, alpha${ray ? ',vec4f(0),vec4f(0),vec4f(0)' : ''}${local ? ',depthModel' : ''}${contours ? ',nativeCenter,nativeX,nativeY' : ''});
 }
 
-@compute @workgroup_size(${lanes})
+@compute @workgroup_size(${spatial ? spatialGroupSize : lanes})
 fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) lane: u32${cullOpaque ? ', @builtin(workgroup_id) group: vec3u' : ''}) {
+  // Spatial membership changes dispatch order only. Radix slots and tie
+  // breaks still use the original chunk row, even on rejected workgroups.
+  ${spatial ? 'var row = id.x; if (row < chunk.identity.z) { row = sourceRows[row]; }' : 'let row = id.x;'}
   ${cullOpaque ? `
   if (lane == 0u) { rejected = u32(hidden(group.x)); }
   if (workgroupUniformLoad(&rejected) != 0u) {
-    ${radix ? 'if (id.x < chunk.identity.z) { keys[sourceOffset.x + id.x] = vec4u(0u); }' : ''}
+    ${radix ? 'if (row < chunk.identity.z) { keys[sourceOffset.x + row] = vec4u(0u); }' : ''}
     return;
   }
   ` : ''}
@@ -334,8 +339,8 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
   workgroupBarrier();
   var depth: f32;
   var ellipse: Ellipse;
-  if (id.x < chunk.identity.z) {
-    var point = ${packed ? 'loadPoint(id.x)' : 'chunk.points[id.x]'};
+  if (row < chunk.identity.z) {
+    var point = ${packed ? 'loadPoint(row)' : 'chunk.points[row]'};
     ${adapter ? 'point = adaptPoint(point, chunk.identity.x);' : ''}
     let xyz = (camera.view * vec4f(point.position.xyz, 1.0)).xyz;
     depth = -xyz.z;
@@ -352,8 +357,8 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
   if (ellipse.alpha > 0.0) {
     let slot = first + offset;
     ellipses[slot] = ellipse;
-    keys[${radix ? 'sourceOffset.x + id.x' : 'slot'}] = vec4u(bitcast<u32>(depth), chunk.identity.x, id.x, slot);
-  }${radix ? ' else if (id.x < chunk.identity.z) { keys[sourceOffset.x + id.x] = vec4u(0u); }' : ''}
+    keys[${radix ? 'sourceOffset.x + row' : 'slot'}] = vec4u(bitcast<u32>(depth), chunk.identity.x, row, slot);
+  }${radix ? ' else if (row < chunk.identity.z) { keys[sourceOffset.x + row] = vec4u(0u); }' : ''}
 }
 `;
 

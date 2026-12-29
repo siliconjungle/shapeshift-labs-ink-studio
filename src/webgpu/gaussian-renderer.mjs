@@ -8,8 +8,8 @@ import { createGaussianTiles, gaussianTileSize } from './gaussian-tiles.mjs';
 import { createGaussianVisibility } from './gaussian-visibility.mjs';
 import { createGaussianChunkArena } from './gaussian-chunk-arena.mjs';
 import { decodePackedGaussianChunk, inspectPackedGaussianChunk } from '../gaussian-packed-chunk.mjs';
-import { createGaussianDepthPyramid, gaussianGroupBounds, gaussianGroupBytes } from './gaussian-opaque-cull.mjs';
-import { sortTile, mergeTile, projectionShader, dispatchShader, sortingShader, mergeDepthShader,
+import { createGaussianDepthPyramid, gaussianGroupBounds, gaussianGroupBytes, spatialRows } from './gaussian-opaque-cull.mjs';
+import { sortTile, spatialGroupSize, mergeTile, projectionShader, dispatchShader, sortingShader, mergeDepthShader,
   rasterShader, resolveShader } from './gaussian-shaders.mjs';
 
 const wordBytes = 4;
@@ -45,9 +45,11 @@ function stagesFor(capacity) {
 }
 
 export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm', pointAdapter,
-  contours = pointAdapter?.contours ?? false, chunkArenaBytes = 0, opaqueDepthCull = false } = {}) {
+  contours = pointAdapter?.contours ?? false, chunkArenaBytes = 0, opaqueDepthCull = false, spatialDepthGroups = false } = {}) {
   if (!device?.createComputePipelineAsync || !globalThis.GPUBufferUsage)
     throw new TypeError('A WebGPU device is required');
+  if (typeof spatialDepthGroups!=='boolean' || (spatialDepthGroups && !opaqueDepthCull))
+    throw new TypeError('Spatial depth groups require opaque depth culling');
   if (typeof opaqueDepthCull!=='boolean') throw new TypeError('Opaque depth culling must be a boolean');
   const usage = GPUBufferUsage;
   const { limits, queue } = device;
@@ -185,7 +187,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
 
   const maxStorage = Math.min(limits.maxBufferSize, limits.maxStorageBufferBindingSize);
   const maxSplats = Math.min(4_000_000, Math.floor((maxStorage - gaussianChunkBytes(0)) / splatBytes),
-    limits.maxComputeWorkgroupsPerDimension * (sortTile / 2));
+    limits.maxComputeWorkgroupsPerDimension * (spatialDepthGroups ? spatialGroupSize : sortTile / 2));
 
   function assertOpen() {
     if (disposed) throw new Error('Gaussian renderer is disposed');
@@ -205,14 +207,28 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     return { points, buffer:points, offset:0, release:() => points.destroy() };
   }
 
-  const chunkBoundsBytes = (count, footprints) => opaqueDepthCull && !pointAdapter && !footprints ? gaussianGroupBytes(count) : 0;
+  const chunkBoundsBytes = (count, footprints) => opaqueDepthCull && !pointAdapter && !footprints
+    ? gaussianGroupBytes(count, spatialDepthGroups) + (spatialDepthGroups ? count*4 : 0) : 0;
   function groupBounds(data, slot) {
     if (slot.transient || !chunkBoundsBytes(slot.count,slot.footprints)) return null;
-    const values = gaussianGroupBounds(slot.packed ? decodePackedGaussianChunk(data,slot.count) : data);
+    const points = slot.packed ? decodePackedGaussianChunk(data,slot.count) : data;
+    const order = spatialDepthGroups ? spatialRows(points) : null;
+    const values = gaussianGroupBounds(points, order);
     const bounds = buffer('Gaussian occlusion group bounds', values.byteLength, usage.STORAGE, true);
-    new Float32Array(bounds.getMappedRange()).set(values);
-    bounds.unmap();
-    return bounds;
+    try {
+      new Float32Array(bounds.getMappedRange()).set(values);
+      bounds.unmap();
+      if (order) {
+        slot.sourceRows = buffer('Gaussian spatial row indices', order.byteLength, usage.STORAGE, true);
+        new Uint32Array(slot.sourceRows.getMappedRange()).set(order);
+        slot.sourceRows.unmap();
+      }
+      return bounds;
+    } catch (error) {
+      slot.sourceRows?.destroy();
+      bounds.destroy();
+      throw error;
+    }
   }
 
   function createFootprintAtlas(styles,api) {
@@ -265,11 +281,12 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
   function attachChunk(slot, order, bytes, began, data) {
     if (data) slot.bounds=groupBounds(data,slot);
     const handle = Object.freeze({ get count() { return slot.count; }, order,
-      bytes:bytes+(slot.bounds?.size??0), cpuMs: performance.now() - began, dispose() {
+      bytes:bytes+(slot.bounds?.size??0)+(slot.sourceRows?.size??0), cpuMs: performance.now() - began, dispose() {
       if (chunks.delete(handle)) {
         invalidateProjection(handle);
         slot.cloth?.dispose();
         slot.bounds?.destroy();
+        slot.sourceRows?.destroy();
         slot.release();
       }
     } });
@@ -346,6 +363,8 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     // Updated rows continue through ordinary projection, with no stale bounds.
     slot.bounds?.destroy();
     slot.bounds=null;
+    slot.sourceRows?.destroy();
+    slot.sourceRows=null;
     if (count !== slot.count) queue.writeBuffer(slot.buffer, slot.offset + 8, Uint32Array.of(count));
     slot.count = count;
     return data.byteLength;
@@ -544,12 +563,13 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
       if (!binding) {
         binding = group(pipeline, camera, chunk.points, workspace.ellipses, radix?.seed ?? workspace.keys, workspace.draw,
           ...(adapterUniforms ? [adapterUniforms] : []), ...adapterBindings,
-          ...(occlusion ? [chunk.bounds,{binding:6,resource:pyramid},opaqueProjectionBuffer] : []));
+          ...(occlusion ? [chunk.bounds,{binding:6,resource:pyramid},opaqueProjectionBuffer] : []),
+          ...(occlusion && chunk.sourceRows ? [chunk.sourceRows] : []));
         bindings.set(handle, binding);
       }
       visibility.setBindGroup(0, binding);
       if (radix) visibility.setBindGroup(1, radix.placement(pipeline, handle));
-      visibility.dispatchWorkgroups(Math.ceil(handle.count / (sortTile / 2)));
+      visibility.dispatchWorkgroups(Math.ceil(handle.count / (occlusion && spatialDepthGroups ? spatialGroupSize : sortTile / 2)));
     }
     // Depth ties use source identities. Radix writes each chunk into a
     // disjoint source-ordered range, so packed and unpacked dispatches can
@@ -676,7 +696,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
         const index = Number(packed)+2*Number(radix);
         return opaqueProjects[index] ??= device.createComputePipeline({ layout:'auto',compute:{
           module:shader('Project Gaussian groups with opaque depth',
-            projectionShader(false,false,false,undefined,artCamera,packed,radix,true)),entryPoint:'main'
+            projectionShader(false,false,false,undefined,artCamera,packed,radix,true,spatialDepthGroups)),entryPoint:'main'
         }});
       }
       if (!packed && !radix) return project;

@@ -135,6 +135,30 @@ function exactOrder(depth, words, order, scratch, counts) {
   return true;
 }
 
+// Small non-instanced draws spend most of their sort prefixing 65,536
+// empty bins. Use the same 16-bit keys in two stable byte passes.
+// The tail of counts is free for temporary row IDs until the next call.
+function shortOrder(total, depth, min, scale, keys, order, counts, rasterRows) {
+  counts.fill(0, 0, 512);
+  for (let i = 0; i < total; i++) {
+    if (rasterRows && rasterRows[i * 16 + 3] <= 0) continue;
+    const k = keys[i] = (depth[i] - min) * scale | 0;
+    counts[k & 255]++;
+    counts[256 + (k >>> 8)]++;
+  }
+  const next = prefix(counts, 0, 256);
+  prefix(counts, 256, 512);
+  for (let i = 0; i < total; i++) {
+    if (rasterRows && rasterRows[i * 16 + 3] <= 0) continue;
+    counts[512 + counts[keys[i] & 255]++] = i;
+  }
+  for (let j = 0; j < next; j++) {
+    const i = counts[512 + j];
+    order[counts[256 + (keys[i] >>> 8)]++] = i;
+  }
+  return order.length === next ? order : order.subarray(0, next);
+}
+
 export function createDepthSorter() {
   const counts = new Uint32Array(65536);
   let depth, words, keys, order;
@@ -159,10 +183,24 @@ export function createDepthSorter() {
     const project = eye && world.gaussianSort === 'cameraDistance' ?
       (x,y,z) => -((x-eye[0])**2 + (y-eye[1])**2 + (z-eye[2])**2) :
       (x,y,z) => m2*x + m6*y + m10*z + m14;
-    for (let i = 0, o = 0; i < count; i++, o += 16)
-      depth[i] = project(data[o], data[o + 1], data[o + 2]);
-    for (const i of world.moving ?? []) {
-      if (i >= count) continue;
+    let min = Infinity, max = -Infinity;
+    // Project static spans between moving rows. Compare after rounding
+    // to Float32, just as in a separate scan over the stored depths.
+    const motion = world.moving ?? [];
+    const moving = Array.isArray(motion) || ArrayBuffer.isView(motion) ? motion : Array.from(motion);
+    let cursor = 0, rescan = false;
+    for (let j = 0; j <= moving.length; j++) {
+      const i = j < moving.length ? moving[j] : count;
+      if (i < 0 || i > count || !Number.isInteger(i)) continue;
+      for (let o = cursor * 16; cursor < i; cursor++, o += 16) {
+        const z = Math.fround(project(data[o], data[o + 1], data[o + 2]));
+        depth[cursor] = z;
+        if (z < min) min = z;
+        if (z > max) max = z;
+      }
+      if (i === count) continue;
+      if (cursor === i) cursor++;
+      else rescan = true; // Unordered motion overwrites an earlier projection.
       const o = i * 16, kind = data[o + 11] % 16;
       const phase = data[o + 12], speed = data[o + 13], range = data[o + 14];
       let x = data[o], y = data[o + 1], z = data[o + 2];
@@ -182,6 +220,8 @@ export function createDepthSorter() {
         x = nx;
       } else y += Math.sin(time * speed + phase) * range;
       depth[i] = project(x, y, z);
+      if (depth[i] < min) min = depth[i];
+      if (depth[i] > max) max = depth[i];
     }
     const bones = world.anim?.bones;
     if (bones) for (const i of world.anim.boned ?? []) {
@@ -198,12 +238,20 @@ export function createDepthSorter() {
     }
     let nextInstance = count;
     for (const row of instances ?? [])
-      for (let o = 0; o < row.asset.data.length; o += 16) depth[nextInstance++] = placedDepth(row,o,project);
-    let min = Infinity, max = -Infinity;
-    for (let i = 0; i < total; i++) {
-      const z = depth[i];
-      if (z < min) min = z;
-      if (z > max) max = z;
+      for (let o = 0; o < row.asset.data.length; o += 16) {
+        const z = placedDepth(row,o,project);
+        depth[nextInstance++] = z;
+        if (z < min) min = z;
+        if (z > max) max = z;
+      }
+    if (rescan || bones) {
+      min = Infinity;
+      max = -Infinity;
+      for (let i = 0; i < total; i++) {
+        const z = depth[i];
+        if (z < min) min = z;
+        if (z > max) max = z;
+      }
     }
     // Keep the same quantization as the fully expanded world. Most culled
     // placements cannot change the extrema and need only an AABB test.
@@ -232,6 +280,8 @@ export function createDepthSorter() {
       return stabilize(sorted, depth);
     }
     const scale = 65535 / (max - min || 1);
+    if (!instances && total <= 16384)
+      return shortOrder(total, depth, min, scale, keys, order, counts, rasterRows);
     counts.fill(0);
     // Keep even hidden rows in the depth range so that the quantized tie order
     // of visible rows matches the draw that discards those rows in the shader.

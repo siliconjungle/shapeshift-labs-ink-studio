@@ -169,6 +169,7 @@ function makeSculpt(B, rest) {
     if (o.hold) return p; // held: made to be combined into another solid, not drawn by itself
     const separated = o.ghost || o.paintOverlay;
     if (S.collide && (separated || (p.mat.skip && !p.mat.solid))) return p; // when only what can be walked on matters, leave out what is drawn but not solid
+    if (!separated && o.neg) cutGrid = null;
     (separated ? ghosts : o.neg ? neg : pos).push(p);
     if (p.mat.omitFromProxy && !separated && !o.neg) hasOptionalProxy = true;
     return p;
@@ -867,7 +868,42 @@ function makeSculpt(B, rest) {
     gmin = [0, 0, 0],
     gdim = [1, 1, 1],
     CS = 1.25;
+  let cutGrid = null;
+  const noCuts = [];
+  // The original cutter test rejects samples outside p.br + .5. Index a
+  // conservative box around that sphere and keep the exact test below.
+  // Only active while baking. Retained fields and live edits stay uncached.
+  function bakeCuts() {
+    if (neg.length < 8 || grid.length > 131072) return null;
+    const cells = new Array(grid.length);
+    let budget = Math.min(262144, neg.length * 128);
+    for (const p of neg) {
+      const radius = Math.abs(p.br + .5);
+      if (!Number.isFinite(radius) || radius > 1e8) return null;
+      const lo = [], hi = [];
+      let refs = 1;
+      for (let k = 0; k < 3; k++) {
+        const c = p.bc[k];
+        if (!Number.isFinite(c)) return null;
+        const e = radius + 8 * Number.EPSILON * (1 + Math.abs(c) + radius);
+        lo[k] = Math.max(0, Math.floor((c - e - gmin[k]) / CS));
+        hi[k] = Math.min(gdim[k] - 1, Math.floor((c + e - gmin[k]) / CS));
+        refs *= Math.max(0, hi[k] - lo[k] + 1);
+      }
+      if (!refs) continue;
+      if ((budget -= refs) < 0) return null;
+      // Source order is significant when two cuts have equal distances.
+      for (let x = lo[0]; x <= hi[0]; x++)
+        for (let y = lo[1]; y <= hi[1]; y++)
+          for (let z = lo[2]; z <= hi[2]; z++) {
+            const cell = (x * gdim[1] + y) * gdim[2] + z;
+            (cells[cell] || (cells[cell] = [])).push(p);
+          }
+    }
+    return cells;
+  }
   function buildGrid() {
+    cutGrid = null;
     pos.sort((a, b) => a.g - b.g);
     let lo = [1e9, 1e9, 1e9],
       hi = [-1e9, -1e9, -1e9];
@@ -915,8 +951,12 @@ function makeSculpt(B, rest) {
     const ix = Math.floor((x - gmin[0]) / CS),
       iy = Math.floor((y - gmin[1]) / CS),
       iz = Math.floor((z - gmin[2]) / CS);
-    if (ix >= 0 && iy >= 0 && iz >= 0 && ix < gdim[0] && iy < gdim[1] && iz < gdim[2])
-      list = grid[(ix * gdim[1] + iy) * gdim[2] + iz] || always;
+    let cuts = neg;
+    if (ix >= 0 && iy >= 0 && iz >= 0 && ix < gdim[0] && iy < gdim[1] && iz < gdim[2]) {
+      const cell = (ix * gdim[1] + iy) * gdim[2] + iz;
+      list = grid[cell] || always;
+      if (cutGrid) cuts = cutGrid[cell] || noCuts;
+    }
     for (let i = 0; i < list.length; i++) {
       const p = list[i];
       if (p === exclude || proxyOnly && p.mat.omitFromProxy || castOnly && p.shadowCaster === false) continue;
@@ -960,8 +1000,8 @@ function makeSculpt(B, rest) {
     if (d > MARG) d = MARG;
     own = o;
     ownNeg = null;
-    for (let i = 0; i < neg.length; i++) {
-      const p = neg[i],
+    for (let i = 0; i < cuts.length; i++) {
+      const p = cuts[i],
         dx = x - p.bc[0],
         dy = y - p.bc[1],
         dz = z - p.bc[2],
@@ -2488,6 +2528,10 @@ function makeSculpt(B, rest) {
     return plan.stats;
   }
   S.bake = () => {
+    try { return bake(); }
+    finally { cutGrid = null; }
+  };
+  const bake = () => {
     shadowMarch = bakedShadowMarch({ steps: S.shSteps, distance: S.shLen, emptySpace: S.shEmptySpace });
     const override = typeof globalThis !== 'undefined' ? globalThis.INK_ADAPTIVE_SAMPLING : undefined;
     const sampling = !S.capture && SculptSampling.prepare(override ?? S.adaptiveSampling);
@@ -2498,6 +2542,7 @@ function makeSculpt(B, rest) {
     if(S.stipple&&S.stipple!==true&&(typeof S.stipple!=='object'||Array.isArray(S.stipple)))throw new TypeError('Stippling needs a boolean or settings');
     stippleProfile=Stippling.prepare(S.stipple ? {light:S.sun,ambient:S.amb,...(S.stipple===true?{}:S.stipple)} : S.stipple);stippleCandidates=stippleProfile&&!S.capture?[]:null;stippleProbes=0;
     buildGrid();
+    cutGrid = bakeCuts();
     const topPaint = new Map();
     L = S.sun;
     for (const p of pos.concat(neg)) {

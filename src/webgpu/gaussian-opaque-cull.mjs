@@ -1,14 +1,62 @@
-import { sortTile, opaqueDepthTile as baseTile } from './gaussian-shaders.mjs';
+import { sortTile, spatialGroupSize, opaqueDepthTile as baseTile } from './gaussian-shaders.mjs';
 
 const roundUp = n => 2 ** Math.ceil(Math.log2(n));
-export const gaussianGroupBytes = count => Math.ceil(count/(sortTile/2))*32;
+export const gaussianGroupBytes = (count, spatial = false) =>
+  Math.ceil(count / (spatial ? spatialGroupSize : sortTile / 2)) * 32;
 
-export function gaussianGroupBounds(data) {
-  const rows = sortTile / 2, stride = 16, count = data.length / stride;
-  const groups = new Float32Array(gaussianGroupBytes(count)/4);
+// Keep the original storage and stable depth keys. Change only which source
+// rows a workgroup tests together. The index is built once on static upload.
+export function spatialRows(data) {
+  const n = data.length / 16;
+  let lx=Infinity, ly=Infinity, lz=Infinity, hx=-Infinity, hy=-Infinity, hz=-Infinity;
+  for (let at=0; at<data.length; at+=16) {
+    const x=data[at],y=data[at+1],z=data[at+2];
+    lx=Math.min(lx,x); ly=Math.min(ly,y); lz=Math.min(lz,z);
+    hx=Math.max(hx,x); hy=Math.max(hy,y); hz=Math.max(hz,z);
+  }
+  // Ten bits per axis form three interleaved radix digits.
+  const sx=1023/(hx-lx||1), sy=1023/(hy-ly||1), sz=1023/(hz-lz||1);
+  function spread(x) {
+    x = (x | x << 16) & 0x030000ff;
+    x = (x | x << 8) & 0x0300f00f;
+    x = (x | x << 4) & 0x030c30c3;
+    return (x | x << 2) & 0x09249249;
+  }
+  const codes=new Uint32Array(n), hist=new Uint32Array(3072);
+  const order=new Uint32Array(n), tmp=new Uint32Array(n);
+  for (let i=0, at=0; i<n; i++,at+=16) {
+    const key=spread((data[at]-lx)*sx) | (spread((data[at+1]-ly)*sy)<<1) |
+      (spread((data[at+2]-lz)*sz)<<2);
+    codes[i]=key;
+    hist[key&1023]++;
+    hist[1024+((key>>>10)&1023)]++;
+    hist[2048+(key>>>20)]++;
+  }
+  for (let d=0; d<3; d++) {
+    let count=0;
+    for (let j=d*1024; j<(d+1)*1024; j++) {
+      const v=hist[j]; hist[j]=count; count+=v;
+    }
+  }
+  for (let i=0; i<n; i++) order[hist[codes[i]&1023]++]=i;
+  for (let i=0; i<n; i++) {
+    const row=order[i];
+    tmp[hist[1024+((codes[row]>>>10)&1023)]++]=row;
+  }
+  for (let i=0; i<n; i++) {
+    const row=tmp[i];
+    order[hist[2048+(codes[row]>>>20)]++]=row;
+  }
+  return order;
+}
+
+export function gaussianGroupBounds(data, order) {
+  const rows = order ? spatialGroupSize : sortTile / 2, stride = 16, count = data.length / stride;
+  const groups = new Float32Array(gaussianGroupBytes(count, !!order)/4);
   for (let first = 0, group = 0; first < count; first += rows, group += 8) {
     let lowX=Infinity,lowY=Infinity,lowZ=Infinity,highX=-Infinity,highY=-Infinity,highZ=-Infinity,variance=0;
-    for (let at=first*stride, end=Math.min(first+rows,count)*stride; at<end; at+=stride) {
+    for (let i=first, end=Math.min(first+rows,count); i<end; i++) {
+      const at = (order ? order[i] : i)*stride;
       const x=data[at],y=data[at+1],z=data[at+2];
       lowX=Math.min(lowX,x); highX=Math.max(highX,x);
       lowY=Math.min(lowY,y); highY=Math.max(highY,y);
