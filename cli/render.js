@@ -39,6 +39,7 @@ const CameraStaging = require('../src/camera-staging.js');
 const CameraLens = require('../src/camera-lens.js');
 const RenderContract = require('../src/render-contract.js');
 const CameraImpulses = require('../src/camera-impulses.js');
+const { orderByDepth } = require('./depth-order.js');
 const SplatOrder = require('../src/splat-order.js');
 const Cutaway = require('../src/cutaway.js');
 const { blendLayers } = require('./translucent-layers.js');
@@ -1877,7 +1878,7 @@ function renderFrame(world, o, preparedPalettes) {
     sortDepth = new Float64Array(N);
     for (let i = 0; i < N; i++) sortDepth[i] = -((X[i]-eye[0])**2 + (Y[i]-eye[1])**2 + (Z[i]-eye[2])**2);
   }
-  order.sort((a, b) => sortDepth[a] - sortDepth[b]);
+  orderByDepth(order, sortDepth);
   if (transparency && !blendDepth && !deep) {
     const { depthTolerance: tolerance } = transparency;
     const depthAt = i => depth[i];
